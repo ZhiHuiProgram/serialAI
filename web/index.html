@@ -1,0 +1,1100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>serialAI - 串口人机协同工作台</title>
+  <link rel="stylesheet" href="xterm.css">
+  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app-container">
+    <!-- 顶部状态与紧凑导航栏 -->
+    <header class="top-nav">
+      <div class="brand">
+        <div class="logo-badge">⚡</div>
+        <span class="brand-title">serial<span class="ai-text">AI</span></span>
+        <span class="version-tag">v0.1</span>
+        <div class="ws-status" id="wsStatus">
+          <span class="status-dot"></span>
+          <span class="status-label">连接中...</span>
+        </div>
+      </div>
+
+      <!-- 会话管理下拉菜单 (紧凑节约空间，勾选即连接) -->
+      <div class="sub-dropdown-wrapper">
+        <button class="btn btn-secondary btn-sm" id="btnSubDropdown" title="展开/收起会话管理列表">
+          <span class="icon">📡</span>
+          <span>会话管理</span>
+          <span class="sub-count-badge" id="subCountBadge">0/0</span>
+          <span class="arrow-icon">▾</span>
+        </button>
+
+        <div class="sub-dropdown-panel hidden" id="subDropdownPanel">
+          <div class="sub-panel-header">
+            <span class="sub-panel-title">会话设备池 (勾选连接 / 取消断开)</span>
+            <div class="quick-sub-actions">
+              <button class="btn-link" id="btnSubAll">全连</button>
+              <button class="btn-link" id="btnSubNone">全断</button>
+            </div>
+          </div>
+          <div class="sub-items-list" id="subItemsList">
+            <!-- 动态填充带勾选框的下拉条目 -->
+          </div>
+        </div>
+      </div>
+
+      <div class="flex-spacer"></div>
+
+      <!-- 顶部操作区 -->
+      <div class="nav-actions">
+        <button class="btn btn-secondary btn-sm" id="btnOpenApiDoc" title="查看开放 API 接口文档与在线调试">
+          📖 API 手册
+        </button>
+        <button class="btn btn-primary-outline btn-sm" id="btnOpenPortManager" title="扫描、连接与手动添加串口">
+          🔌 串口设备管理
+        </button>
+        <button class="btn btn-accent btn-sm" id="btnAiAnalyze" title="唤起 AI 分析当前窗口日志">
+          🤖 AI 快速诊断
+        </button>
+      </div>
+    </header>
+
+    <!-- 浏览器风格标签页栏 (Tabs) -->
+    <div class="tabs-bar-container">
+      <div class="tabs-scroll-area" id="tabsContainer">
+        <!-- 默认全局汇总 Tab -->
+        <button class="tab-item active" data-tab-id="global">
+          <span class="tab-icon">🌐</span>
+          <span class="tab-title">全局汇总 (所有已订阅)</span>
+          <span class="tab-badge" id="globalBadge">0</span>
+        </button>
+        <!-- 动态独立串口 Tab 会插入在这里 -->
+      </div>
+      
+      <!-- 加号按钮（像浏览器一样新增独立单串口窗口） -->
+      <div class="tab-add-wrapper">
+        <button class="btn-tab-add" id="btnAddTab" title="另开独立单串口窗口">+</button>
+        <!-- 下拉选择菜单 -->
+        <div class="tab-add-dropdown hidden" id="addTabDropdown">
+          <div class="dropdown-header">选择要独立查看的串口:</div>
+          <div class="dropdown-items" id="addTabDropdownItems">
+            <!-- 动态填充可选串口 -->
+          </div>
+        </div>
+      </div>
+
+      <div class="tabs-right-tools">
+        <!-- 分屏控制切换按钮组 (单屏 / 左右双屏 / 上下双屏 / 四宫格) -->
+        <div class="split-mode-toggle" id="splitModeToggle" title="多终端分屏展示模式">
+          <button class="split-btn active" data-split="1" title="单屏展示 (1x1)">⯀ 单屏</button>
+          <button class="split-btn" data-split="2-col" title="左右双分屏 (1x2)">◫ 左右</button>
+          <button class="split-btn" data-split="2-row" title="上下双分屏 (2x1)">⬒ 上下</button>
+          <button class="split-btn" data-split="4" title="四宫格分屏 (2x2)">⊞ 四屏</button>
+        </div>
+
+        <!-- 导出/下载当前窗口日志按钮 -->
+        <button class="btn btn-secondary btn-sm btn-download-logs" id="btnDownloadLogs" title="下载/导出当前窗口的所有日志内容">
+          📥 下载日志
+        </button>
+
+        <!-- 终端时间戳切换按钮 (全终端模式统一集成) -->
+        <button class="btn btn-secondary btn-sm btn-toggle-ts active" id="btnToggleTimestamp" title="开启/关闭终端行首毫秒时间戳前缀 (淡灰色 ANSI 呈现)">
+          ⏱️ 时间戳
+        </button>
+
+        <!-- 二进制/HEX 模式切换按钮 (作用于当前聚焦串口) -->
+        <button class="btn btn-secondary btn-sm btn-toggle-hex" id="btnToggleHexMode" title="在普通文本/CLI终端与二进制 HEX 视图 (Wireshark 16字节双栏十六进制+ASCII) 之间切换">
+          🔢 HEX 模式
+        </button>
+
+        <div class="search-box" id="searchBoxWrap">
+          <input type="text" id="logFilterInput" placeholder="🔍 过滤/查找日志 (支持实时 Grep 筛选)..." />
+          <button class="btn-clear-search hidden" id="btnClearSearch" title="清空过滤条件">✕</button>
+        </div>
+        <div class="log-limit-wrap" id="logLimitWrap" title="设置终端保留的最大回滚行数，超限自动丢弃更早日志以保障极速流畅">
+          <span class="limit-label">上限:</span>
+          <select id="selectMaxLogs" class="select-max-logs">
+            <option value="1000">1,000 行</option>
+            <option value="3000">3,000 行</option>
+            <option value="5000">5,000 行</option>
+            <option value="10000" selected>10,000 行</option>
+            <option value="30000">30,000 行</option>
+            <option value="50000">50,000 行</option>
+            <option value="100000">100,000 行</option>
+          </select>
+        </div>
+        <label class="toggle-checkbox" id="autoScrollToggleWrap" title="自动滚动到底部">
+          <input type="checkbox" id="autoScrollToggle" checked />
+          <span>自动滚动</span>
+        </label>
+        <button class="btn-icon" id="btnClearLogs" title="清空当前终端屏幕 (包含回放缓存)">🧹</button>
+      </div>
+    </div>
+
+    <!-- 核心终端展示主区域 (统一由高性能 xterm.js 驱动) -->
+    <main class="terminal-main">
+      <div class="terminal-xterm-view" id="xtermViewport">
+        <div class="xterm-wrapper" id="xtermWrapper"></div>
+        <!-- xterm 终端悬停提示与快速回到底部浮动胶囊 (MobaXterm 风格) -->
+        <button class="terminal-scroll-pill hidden" id="xtermScrollPill" title="点击立即回到底部并恢复实时流">
+          <span>⏸️ 终端输出已悬停 (<span id="xtermScrollCount">0</span> 行未看)</span>
+          <span class="pill-action">回到底部 ➔</span>
+        </button>
+        <div class="xterm-bottom-bar" id="xtermBottomBar">
+          <span class="xterm-tip">⌨️ 终端交互模式：点击窗口直接敲键盘输入 | 完整支持 vi、top、Tab 补全、Ctrl+C 中断</span>
+          <div class="xterm-keys">
+            <!-- 自定义快捷指令区域 -->
+            <div class="xterm-quick-cmds" id="xtermQuickCmds"></div>
+            <button class="key-chip key-chip-manage" id="btnManageQuickCmds" title="自定义快捷指令管理 (添加、编辑、常用预设)">⚙️ 指令</button>
+            <span class="bar-divider"></span>
+            <!-- 控制按键 -->
+            <button class="key-chip" data-key="^C" title="发送中断信号 (Ctrl+C)">Ctrl+C</button>
+            <button class="key-chip" data-key="\t" title="发送 Tab 补全">Tab</button>
+            <button class="key-chip" data-key="\r" title="发送回车">Enter</button>
+            <button class="key-chip" data-key="\x1b" title="发送 Esc (退出 vi 模式)">Esc</button>
+            <button class="key-chip" id="btnXtermClear" title="清除屏幕并复位字符集">Clear</button>
+            <button class="key-chip" id="btnXtermReset" title="复位终端状态机与字符集 (消除制表符/乱码并恢复正常英文字符)">Reset 复位</button>
+            <button class="key-chip" id="btnToggleXtermBar" title="收起/展开底部按键栏">收起</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 底部控制与指令发送栏 (可选收起) -->
+    <footer class="bottom-dock hidden" id="bottomDock">
+      <div class="dock-presets">
+        <span class="preset-label">快捷指令:</span>
+        <button class="preset-chip" data-cmd="help">help</button>
+        <button class="preset-chip" data-cmd="status">status</button>
+        <button class="preset-chip" data-cmd="sensor_read">sensor_read</button>
+        <button class="preset-chip" data-cmd="reboot">reboot</button>
+        <span class="flex-spacer"></span>
+        <span class="mode-indicator" id="activeScopeLabel">目标: 全局已订阅</span>
+      </div>
+
+      <div class="cmd-input-row">
+        <div class="target-selector-wrapper">
+          <label for="targetPortSelect">发送至:</label>
+          <select id="targetPortSelect" class="port-select">
+            <option value="ALL">🌐 全局广播</option>
+            <!-- 动态填充活跃端口 -->
+          </select>
+        </div>
+
+        <div class="input-wrapper">
+          <input type="text" id="cmdInput" placeholder="输入要发送的串口指令 (Enter 发送，↑/↓ 翻阅历史)..." autocomplete="off" />
+        </div>
+
+        <label class="toggle-checkbox hex-toggle-label" title="以十六进制 HEX 格式发送指令 (例如: 55 AA 01 02 或 0xA0 0x01)">
+          <input type="checkbox" id="sendHexToggle" />
+          <span>HEX 发送</span>
+        </label>
+
+        <button class="btn btn-primary" id="btnSend">
+          <span>发送</span>
+          <kbd>↵</kbd>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 串口设备管理弹窗 (扫描结果、手动添加、模拟管理) -->
+  <div class="modal-overlay hidden" id="portManagerModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h3>🔌 串口设备管理器</h3>
+          <span class="modal-subtitle">扫描硬件设备、添加新串口或 SSH 到会话管理池</span>
+        </div>
+        <button class="modal-close-btn" id="btnClosePortModal">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- 区域 1: 物理硬件串口扫描结果列表 -->
+        <section class="modal-section">
+          <div class="section-title-row">
+            <h4>🔍 本机物理串口扫描详情</h4>
+            <button class="btn btn-secondary btn-sm" id="btnRefreshScan">🔄 重新扫描</button>
+          </div>
+          <div class="hardware-port-table" id="hardwarePortsList">
+            <!-- 动态填充硬件端口卡片 -->
+          </div>
+        </section>
+
+        <!-- 区域 2: 手动添加串口 (未扫描出或虚拟路径) -->
+        <section class="modal-section">
+          <div class="section-title-row">
+            <h4>➕ 手动添加串口设备</h4>
+            <span class="section-hint">用于未自动识别到的设备节点（如 COM3、/dev/ttyS0、/dev/pts/1 等）</span>
+          </div>
+          <div class="manual-add-form">
+            <div class="form-group flex-2">
+              <label>串口路径 / 节点名称:</label>
+              <input type="text" id="manualPortName" placeholder="例如: COM3 或 /dev/ttyUSB2" />
+            </div>
+            <div class="form-group flex-1">
+              <label>波特率:</label>
+              <select id="manualBaudRate">
+                <option value="115200" selected>115200</option>
+                <option value="9600">9600</option>
+                <option value="19200">19200</option>
+                <option value="38400">38400</option>
+                <option value="57600">57600</option>
+                <option value="230400">230400</option>
+                <option value="460800">460800</option>
+                <option value="921600">921600</option>
+                <option value="1500000">1500000</option>
+              </select>
+            </div>
+            <div class="form-group form-action">
+              <button class="btn btn-primary" id="btnManualConnect">➕ 添加到会话</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 区域 3: 新建 SSH 远程终端连接 -->
+        <section class="modal-section">
+          <div class="section-title-row">
+            <h4>🌐 添加 SSH 远程终端连接</h4>
+            <span class="section-hint">连接 Linux SOC 开发板、工控机或服务器，与串口在同一毫秒时间线上交互</span>
+          </div>
+          <div class="ssh-connect-card">
+            <div class="ssh-form-row">
+              <div class="form-group flex-2">
+                <label>主机 / IP 地址:</label>
+                <input type="text" id="sshHost" placeholder="例如: 192.168.1.100" />
+              </div>
+              <div class="form-group flex-1">
+                <label>端口:</label>
+                <input type="number" id="sshPort" value="22" placeholder="22" />
+              </div>
+              <div class="form-group flex-1">
+                <label>用户名:</label>
+                <input type="text" id="sshUser" placeholder="root" value="root" />
+              </div>
+              <div class="form-group flex-1">
+                <label>登录密码:</label>
+                <input type="password" id="sshPassword" placeholder="输入密码 (免密留空)" />
+              </div>
+            </div>
+            <div class="ssh-form-row mt-2">
+              <div class="form-group flex-2">
+                <label>会话别名 (可选，用于标签页名称):</label>
+                <input type="text" id="sshAlias" placeholder="例如: SOC_SSH (留空默认显示 IP)" />
+              </div>
+              <div class="form-group form-action">
+                <button class="btn btn-primary btn-connect-ssh" id="btnSshConnect">➕ 添加到会话</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 区域 4: 虚拟模拟串口管理 (测试用) -->
+        <section class="modal-section">
+          <div class="section-title-row">
+            <h4>🧪 虚拟模拟串口 (用于无硬件时的测试演练)</h4>
+            <button class="btn btn-secondary btn-sm" id="btnAddNewMock">+ 新增测试模拟串口</button>
+          </div>
+          <p class="mock-desc-text">
+            💡 <strong>模拟串口说明：</strong> 用于测试阶段在没有连接物理硬件时，验证多串口订阅、时序对齐、指令收发以及 AI 诊断闭环。接上真实板子后，可随时关闭移除以下模拟串口。
+          </p>
+          <div class="mock-ports-list" id="mockPortsList">
+            <!-- 动态填充模拟串口列表 -->
+          </div>
+        </section>
+      </div>
+
+      <div class="modal-footer">
+        <span class="footer-tip">已添加的设备将沉淀在顶部「📡 会话管理」池中，勾选方框即可实时建立硬件/SSH连接。</span>
+        <button class="btn btn-secondary" id="btnDoneModal">完成并关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- API 接口手册与交互测试 Modal -->
+  <div class="modal-overlay hidden" id="apiDocModal">
+    <div class="modal-card api-doc-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h3>📖 serialAI 开放 API 交互手册 & 接入文档</h3>
+          <span class="modal-subtitle">专为外部 AI Agent、自动化测试脚本与大语言模型对接设计，告别盲盒，支持在线调试</span>
+        </div>
+        <button class="modal-close-btn" id="btnCloseApiDocModal" title="关闭">✕</button>
+      </div>
+
+      <!-- 选项卡导航 -->
+      <div class="api-doc-tabs">
+        <button class="api-tab-btn active" data-tab="rest">🌐 RESTful HTTP 接口 (8)</button>
+        <button class="api-tab-btn" data-tab="ws">🔌 WebSocket 实时流</button>
+        <button class="api-tab-btn" data-tab="dict">📋 数据字典 & 事件结构</button>
+        <button class="api-tab-btn" data-tab="agent">🤖 Python AI Agent 对接示例</button>
+      </div>
+
+      <div class="modal-body api-doc-body">
+        <!-- 选项卡 1: RESTful HTTP 接口 -->
+        <div class="api-tab-content active" id="tabContentRest">
+          <div class="api-list-intro">
+            💡 服务端基础路径: <code class="mono-badge">http://127.0.0.1:8080</code> | 全接口支持 CORS 跨域、JSON 输入输出。点击 <strong>「▶️ 在线测试」</strong> 可直接对当前运行服务发起请求并查看真实响应！
+          </div>
+
+          <!-- API 0: /api/help (AI Agent 自描述元数据与工具字典入口) -->
+          <div class="api-card" style="border-color: rgba(168, 85, 247, 0.4); background: rgba(168, 85, 247, 0.04);">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method get" style="background:#9333ea;color:#fff;">GET</span>
+                <span class="api-path">/api/help</span>
+                <span class="version-tag" style="background:rgba(168, 85, 247, 0.2);color:#e879f9;font-weight:600;">🤖 AI 核心自描述入口</span>
+              </div>
+              <span class="api-desc-text">一键获取自描述全量工具字典 (Function Calling Schema & Data Dictionary)</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X GET "http://127.0.0.1:8080/api/help"'>📋 复制 cURL</button>
+                <button class="btn-api-action btn-test-api" data-method="GET" data-endpoint="/api/help">▶️ 在线测试</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">说明与用途:</span>
+                <p class="api-block-desc">
+                  专为大语言模型 (LLM) 与自动化 Agent 设计的自描述入口！AI 发起一次 <code>GET /api/help</code>（或别名 <code>/api/schema</code>）即可动态拉取系统全部 11 项原子工具规范、参数描述及数据字典，大模型可据此实现 100% 自主 Function Calling，无需写死接口文档。
+                </p>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式结构摘要 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "service": "serialAI",
+  "tools": [
+    { "name": "list_ports", "endpoint": "/api/ports", "description": "查询系统串口与连接状态" },
+    { "name": "open_port", "endpoint": "/api/ports/open", "description": "打开/建立串口连接" },
+    { "name": "close_port", "endpoint": "/api/ports/close", "description": "断开串口连接" },
+    { "name": "send_command", "endpoint": "/api/ports/send", "description": "下发指令" },
+    { "name": "get_history", "endpoint": "/api/history", "description": "查询时序日志" }
+    /* 包含全部 11 项原子工具与入参 JSON Schema ... */
+  ],
+  "data_dictionary": { "source_enum": { ... }, "serial_event_structure": { ... } }
+}</code></pre>
+              </div>
+              <div class="api-test-output hidden">
+                <div class="test-output-header">
+                  <span>实时测试响应 (HTTP <span class="test-status">200</span>):</span>
+                  <button class="btn-close-test">收起</button>
+                </div>
+                <pre class="test-json-view"><code></code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 1: /api/ports -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method get">GET</span>
+                <span class="api-path">/api/ports</span>
+              </div>
+              <span class="api-desc-text">查询系统所有物理与开启端口元数据</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X GET "http://127.0.0.1:8080/api/ports"'>📋 复制 cURL</button>
+                <button class="btn-api-action btn-test-api" data-method="GET" data-endpoint="/api/ports">▶️ 在线测试</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">说明与用途:</span>
+                <p class="api-block-desc">枚举系统感知的所有端口（包含底层硬件扫描出来的物理串口、已建立的 SSH 会话以及虚拟模拟测试桩）。常用于 AI 在下发控制前感知设备存在与状态。</p>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>[
+  {
+    "port_name": "COM1_SOC",
+    "is_open": true,
+    "baud_rate": 115200,
+    "is_mock": true,
+    "description": "Virtual AI Simulation Port"
+  }
+]</code></pre>
+              </div>
+              <div class="api-test-output hidden">
+                <div class="test-output-header">
+                  <span>实时测试响应 (HTTP <span class="test-status">200</span>):</span>
+                  <button class="btn-close-test">收起</button>
+                </div>
+                <pre class="test-json-view"><code></code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 2: /api/ports/open -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method post">POST</span>
+                <span class="api-path">/api/ports/open</span>
+              </div>
+              <span class="api-desc-text">打开 / 连接指定物理串口或虚拟端口</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X POST "http://127.0.0.1:8080/api/ports/open" -H "Content-Type: application/json" -d "{\"port_name\":\"COM3\",\"baud_rate\":115200,\"is_mock\":false}"'>📋 复制 cURL</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">请求体 (Request JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "port_name": "COM3",       // 必填: 串口名称 (如 "COM3" 或 "/dev/ttyUSB0")
+  "baud_rate": 115200,       // 可选: 波特率，默认 115200
+  "is_mock": false           // 可选: 是否作为虚拟模拟端口，默认 false
+}</code></pre>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{ "success": true, "message": "端口 COM3 开启成功" }</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 3: /api/ports/close -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method post">POST</span>
+                <span class="api-path">/api/ports/close</span>
+              </div>
+              <span class="api-desc-text">关闭指定端口或中断 SSH 会话</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X POST "http://127.0.0.1:8080/api/ports/close" -H "Content-Type: application/json" -d "{\"port_name\":\"COM3\"}"'>📋 复制 cURL</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">请求体 (Request JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "port_name": "COM3"        // 必填: 需关闭的端口或 SSH 会话名
+}</code></pre>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{ "success": true, "message": "端口 COM3 已关闭" }</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 4: /api/ssh/open -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method post">POST</span>
+                <span class="api-path">/api/ssh/open</span>
+              </div>
+              <span class="api-desc-text">建立远程 SSH 终端通道 (毫秒级与串口时序对齐)</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X POST "http://127.0.0.1:8080/api/ssh/open" -H "Content-Type: application/json" -d "{\"host\":\"192.168.1.100\",\"port\":22,\"username\":\"root\",\"password\":\"123456\"}"'>📋 复制 cURL</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">请求体 (Request JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "host": "192.168.1.100",   // 必填: 目标主机 IP
+  "port": 22,                // 可选: SSH 端口，默认 22
+  "username": "root",        // 必填: 登录用户名
+  "password": "your_password",// 可选: 登录密码 (免密登录可留空)
+  "name": "SOC_SSH"          // 可选: 会话别名，默认形如 SSH:192.168.1.100
+}</code></pre>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{ "success": true, "port_name": "SOC_SSH", "message": "SSH 连接成功" }</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API: /api/ports/exec (大模型专属同步执行) -->
+          <div class="api-card" style="border: 1px solid rgba(168, 85, 247, 0.4); background: linear-gradient(180deg, rgba(168, 85, 247, 0.05) 0%, rgba(15, 23, 42, 0.4) 100%);">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method post" style="background: #a855f7; color: #fff;">POST</span>
+                <span class="api-path">/api/ports/exec</span>
+              </div>
+              <span class="api-desc-text">⚡【大模型专属】同步执行指令并直接获取标准输出 (自动清洗ANSI/回显/提示符，极度省Token)</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X POST "http://127.0.0.1:8080/api/ports/exec" -H "Content-Type: application/json" -d "{\"port_id\":\"COM1_SOC\",\"command\":\"ls -la\"}"'>📋 复制 cURL</button>
+                <button class="btn-api-action btn-test-api" data-method="POST" data-endpoint="/api/ports/exec" data-payload='{"port_id":"COM1_SOC","command":"status"}'>▶️ 在线测试</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">说明与用途:</span>
+                <p class="api-block-desc">大模型 Function Calling / Agent 自动化排障专属核心接口！<strong>调用一次即可直接返回标准输出 stdout</strong>。自动识别 Linux BusyBox 提示符（<code>#</code>、<code>$</code>）或 300ms 静默窗口，同时自动剥离控制台回显、ANSI 颜色码与尾部提示符，输出纯净文本，彻底消除多轮轮询开销，极大节省 Token！</p>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">请求体 (Request JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "port_id": "COM1_SOC",     // 必填: 目标端口 ID (物理名、SSH别名或模拟端口)
+  "command": "ls -la",       // 必填: 执行的 Shell 指令
+  "timeout_ms": 5000,        // 可选: 最大超时毫秒数，默认 5000
+  "wait_silence_ms": 300,    // 可选: 输出静默截断时间，默认 300ms
+  "prompt_pattern": "[#$>]", // 可选: 自定义识别的 Shell 提示符
+  "clean_output": true       // 可选: 自动剥离 ANSI、输入回显与提示符，默认 true (极度省Token)
+}</code></pre>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "success": true,
+  "port_id": "COM1_SOC",
+  "command": "ls -la",
+  "output": "bin\ndev\netc\nhome\nlib\nusr\nvar",
+  "duration_ms": 68,
+  "status": "completed"
+}</code></pre>
+              </div>
+              <div class="api-test-output hidden">
+                <div class="test-output-header">
+                  <span>实时测试响应 (HTTP <span class="test-status">200</span>):</span>
+                  <button class="btn-close-test">收起</button>
+                </div>
+                <pre class="test-json-view"><code></code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 5: /api/ports/send -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method post">POST</span>
+                <span class="api-path">/api/ports/send</span>
+              </div>
+              <span class="api-desc-text">向指定串口或 SSH 发送控制指令 (支持 AI 指令标定)</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X POST "http://127.0.0.1:8080/api/ports/send" -H "Content-Type: application/json" -d "{\"port_id\":\"COM1_SOC\",\"command\":\"help\",\"source\":\"ai_tx\"}"'>📋 复制 cURL</button>
+                <button class="btn-api-action btn-test-api" data-method="POST" data-endpoint="/api/ports/send" data-payload='{"port_id":"COM1_SOC","command":"status","source":"ai_tx"}'>▶️ 在线测试</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">说明与用途:</span>
+                <p class="api-block-desc">AI Agent 执行 Function Calling 或自动化下发排障指令的核心端点。通过指定 <code>"source": "ai_tx"</code>，Web 界面上会实时渲染出高亮紫色 <code>[AI指令]</code> 徽标，人类工程师与 AI 指令严格区分，操作全程透明透明可追溯！</p>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">请求体 (Request JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "port_id": "COM1_SOC",     // 必填: 目标端口 ID (物理名、SSH别名或模拟端口)
+  "command": "dmesg | tail", // 必填: 执行的指令内容 (自动追加回车换行)
+  "source": "ai_tx"          // 可选: "ai_tx" (AI发送，默认) 或 "human_tx" (人类发送)
+}</code></pre>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{ "success": true, "message": "指令已投递" }</code></pre>
+              </div>
+              <div class="api-test-output hidden">
+                <div class="test-output-header">
+                  <span>实时测试响应 (HTTP <span class="test-status">200</span>):</span>
+                  <button class="btn-close-test">收起</button>
+                </div>
+                <pre class="test-json-view"><code></code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 6: /api/history -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method get">GET</span>
+                <span class="api-path">/api/history</span>
+              </div>
+              <span class="api-desc-text">获取历史时序日志 (支持多端口过滤与条数截取)</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X GET "http://127.0.0.1:8080/api/history?tail=20"'>📋 复制 cURL</button>
+                <button class="btn-api-action btn-test-api" data-method="GET" data-endpoint="/api/history?tail=5">▶️ 在线测试 (最近5条)</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">URL 查询参数 (Query Parameters):</span>
+                <p class="api-block-desc">
+                  • <code>ports</code>: 逗号分隔的端口列表（如 <code>ports=COM1_SOC,COM2_MCU</code>，缺省则拉取全部已订阅端口）<br>
+                  • <code>tail</code>: 返回最近多少条日志，默认 100
+                </p>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON 数组):</span>
+                <pre class="api-code-snippet"><code>[
+  {
+    "id": 1024,
+    "port_id": "COM1_SOC",
+    "timestamp_ms": 1728448831123,
+    "time_str": "10:00:31.123",
+    "source": "device_rx",
+    "text": "[Kernel] CPU0: core temp=42.1C, load=0.12"
+  }
+]</code></pre>
+              </div>
+              <div class="api-test-output hidden">
+                <div class="test-output-header">
+                  <span>实时测试响应 (HTTP <span class="test-status">200</span>):</span>
+                  <button class="btn-close-test">收起</button>
+                </div>
+                <pre class="test-json-view"><code></code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- API 7: /api/ai/diagnose -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <div class="api-route">
+                <span class="api-method post">POST</span>
+                <span class="api-path">/api/ai/diagnose</span>
+              </div>
+              <span class="api-desc-text">触发内置 AI 特征诊断与健康度评估</span>
+              <div class="api-card-tools">
+                <button class="btn-api-action btn-copy-curl" data-curl='curl -X POST "http://127.0.0.1:8080/api/ai/diagnose" -H "Content-Type: application/json" -d "{\"port_id\":\"COM1_SOC\"}"'>📋 复制 cURL</button>
+                <button class="btn-api-action btn-test-api" data-method="POST" data-endpoint="/api/ai/diagnose" data-payload='{"port_id":"COM1_SOC"}'>▶️ 在线测试</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">请求体 (Request JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "port_id": "COM1_SOC"      // 可选: 指定分析单一端口，留空或 null 分析全局综合日志
+}</code></pre>
+              </div>
+              <div class="api-section-block">
+                <span class="api-block-title">返回格式 (Response JSON):</span>
+                <pre class="api-code-snippet"><code>{
+  "success": true,
+  "report": "✅ [AI 状态评估] 分析了 COM1_SOC 最近 40 条日志，通信时序平稳，无崩溃与超时迹象..."
+}</code></pre>
+              </div>
+              <div class="api-test-output hidden">
+                <div class="test-output-header">
+                  <span>实时测试响应 (HTTP <span class="test-status">200</span>):</span>
+                  <button class="btn-close-test">收起</button>
+                </div>
+                <pre class="test-json-view"><code></code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 选项卡 2: WebSocket 实时流 -->
+        <div class="api-tab-content" id="tabContentWs">
+          <div class="api-list-intro">
+            🔌 WebSocket 连接地址: <code class="mono-badge">ws://127.0.0.1:8080/ws</code> | 专为实时日志监听、秒级时序对齐、全双工终端互动而生。
+          </div>
+
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">1. 客户端上行数据协议 (Client -> Server)</span>
+            </div>
+            <div class="api-card-body">
+              <p class="api-block-desc">客户端建立 WebSocket 连接后，可发送以下 JSON 结构与后端互动：</p>
+              
+              <div class="api-section-block">
+                <span class="api-block-title">① 动态调整订阅端口 (subscribe):</span>
+                <pre class="api-code-snippet"><code>{
+  "type": "subscribe",
+  "ports": ["COM1_SOC", "COM2_MCU", "COM5"]
+}</code></pre>
+              </div>
+
+              <div class="api-section-block">
+                <span class="api-block-title">② 发送常规命令 (send):</span>
+                <pre class="api-code-snippet"><code>{
+  "type": "send",
+  "port_id": "COM1_SOC",
+  "command": "reboot",
+  "source": "ai_tx"           // "ai_tx" 或 "human_tx"
+}</code></pre>
+              </div>
+
+              <div class="api-section-block">
+                <span class="api-block-title">③ 发送原生按键/字节流 (send_raw，专供 xterm 终端方向键、Tab、Ctrl+C):</span>
+                <pre class="api-code-snippet"><code>{
+  "type": "send_raw",
+  "port_id": "COM1_SOC",
+  "data": "\t"                // 原样发送，不自动补回车换行
+}</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">2. 服务端下行推送协议 (Server -> Client)</span>
+            </div>
+            <div class="api-card-body">
+              <div class="api-section-block">
+                <span class="api-block-title">① 实时单条事件推送 (event):</span>
+                <pre class="api-code-snippet"><code>{
+  "type": "event",
+  "id": 1025,
+  "port_id": "COM1_SOC",
+  "timestamp_ms": 1728448835400,
+  "time_str": "10:00:35.400",
+  "source": "device_rx",
+  "text": "[Heartbeat] System uptime: 1042s"
+}</code></pre>
+              </div>
+
+              <div class="api-section-block">
+                <span class="api-block-title">② 历史日志同步与批量事件 (history / batch):</span>
+                <pre class="api-code-snippet"><code>{
+  "type": "history",         // 初次连上时同步最近历史
+  "events": [ /* SerialEvent 数组 */ ]
+}</code></pre>
+              </div>
+
+              <div class="api-section-block">
+                <span class="api-block-title">③ 端口元数据状态变动通知 (ports_update):</span>
+                <pre class="api-code-snippet"><code>{
+  "type": "ports_update",
+  "ports": [ /* PortInfo 数组 */ ]
+}</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 选项卡 3: 数据字典 -->
+        <div class="api-tab-content" id="tabContentDict">
+          <div class="api-list-intro">
+            📋 统一数据字典标准：规范消息流转语义与时序实体结构，消除设备接入歧义。
+          </div>
+
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">1. 消息来源字段: <code>source</code></span>
+            </div>
+            <div class="api-card-body">
+              <table class="api-dict-table">
+                <thead>
+                  <tr>
+                    <th>source 枚举值</th>
+                    <th>含义说明</th>
+                    <th>前端呈现特点</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>device_rx</code></td>
+                    <td>硬件串口或模拟设备按行打印的业务日志</td>
+                    <td>标准日志显示，带毫秒时间戳与端口标签</td>
+                  </tr>
+                  <tr>
+                    <td><code>device_raw</code></td>
+                    <td>硬件发出的未分行原始字节流</td>
+                    <td>专供 xterm.js 终端模拟器解析，支持 vi 全屏色彩</td>
+                  </tr>
+                  <tr>
+                    <td><code>human_tx</code></td>
+                    <td>人类工程师在前端输入框或终端下发的指令</td>
+                    <td>附带 <code>[人类指令]</code> 标识</td>
+                  </tr>
+                  <tr>
+                    <td><code>ai_tx</code></td>
+                    <td>外部 AI Agent 或自动化巡检脚本下发的排障指令</td>
+                    <td>高亮紫色呈现，附带专属 <code>[AI指令]</code> 徽标</td>
+                  </tr>
+                  <tr>
+                    <td><code>ai_insight</code></td>
+                    <td>AI 诊断模块生成的分析建议与异常警报</td>
+                    <td>醒目卡片显示，供人类工程师参考研判</td>
+                  </tr>
+                  <tr>
+                    <td><code>system</code></td>
+                    <td>串口物理连接/断开、SSH建立等系统级状态提示</td>
+                    <td>黄色/灰度系统通知标识</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">2. 时序事件结构体: <code>SerialEvent</code></span>
+            </div>
+            <div class="api-card-body">
+              <pre class="api-code-snippet"><code>{
+  "id": 1024,                      // 递增的全局唯一事件序号 (u64)
+  "port_id": "COM1_SOC",          // 发生事件的端口标识字符串
+  "timestamp_ms": 1728448831123,  // UNIX 统一毫秒时间戳 (i64)，多核对齐基准
+  "time_str": "10:00:31.123",     // 人类易读格式化时间 "HH:MM:SS.mmm"
+  "source": "device_rx",          // 消息来源 (见上述 source 枚举)
+  "text": "[Network] Eth0 link up"// 日志行或指令正文文本
+}</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- 选项卡 4: Python AI 对接示例 -->
+        <div class="api-tab-content" id="tabContentAgent">
+          <div class="api-list-intro">
+            🤖 专为 AI Agent 设计的智能协同入口：支持<strong>「一键获取全量数据字典与工具集 (/api/help)」</strong>，LLM 大模型无需人工干预即可自主决策选择工具（查端口、读日志、连设备、发指令）！
+          </div>
+
+          <!-- 区域 0: 一键拉取与调试 AI 数据字典 -->
+          <div class="api-card" style="border: 1px solid rgba(168, 85, 247, 0.4); background: linear-gradient(180deg, rgba(168, 85, 247, 0.08) 0%, rgba(15, 23, 42, 0.5) 100%);">
+            <div class="api-card-header">
+              <span class="api-path">⚡ AI 自描述入口: <code>GET /api/help</code> (即取即用 Function Calling 字典)</span>
+              <div class="api-card-tools">
+                <button class="btn btn-accent btn-sm" id="btnFetchAiHelpSchema">⚡ 一键在线获取 AI 字典</button>
+                <button class="btn btn-secondary btn-sm" id="btnCopyAiHelpJson">📋 复制字典 JSON</button>
+              </div>
+            </div>
+            <div class="api-card-body">
+              <p class="api-block-desc">
+                只需一次 HTTP 请求，AI 就能掌握 serialAI 的全部掌控权！包含 11 项原子工具声明、入参规范、数据字典与时序结构体，可直接作为上下文或工具列表喂给 DeepSeek / OpenAI / Claude / 本地 Ollama。
+              </p>
+              <div class="schema-live-preview" id="schemaLivePreview" style="margin-top: 10px;">
+                <pre class="api-code-snippet" style="max-height: 260px; overflow-y: auto;"><code id="codeLiveSchema">{
+  "status": "点击上方「⚡ 一键在线获取 AI 字典」可实时从本地服务加载并展示完整 JSON Schema..."
+}</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- 示例 0: AI 自主动态决策模式代码 -->
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">🧠 示例 0: AI 智能体自主决策模式（获取字典 -> 自动根据意图选取工具执行）</span>
+              <button class="btn-api-action btn-copy-code" id="btnCopyPyAgent">📋 复制代码</button>
+            </div>
+            <div class="api-card-body">
+              <pre class="api-code-snippet"><code id="codePyAgent">import requests
+import json
+
+BASE_URL = "http://127.0.0.1:8080"
+
+# 1. 一键拉取数据字典与自描述工具集 (Agent 启动自省)
+schema = requests.get(f"{BASE_URL}/api/help").json()
+tools = schema["tools"]
+print(f"✅ 成功从 serialAI 载入 {len(tools)} 个可用工具: {[t['name'] for t in tools]}")
+
+# 2. 定义通用的工具分发执行器 (让 AI 动态调用)
+def execute_tool(tool_name: str, **kwargs):
+    tool = next((t for t in tools if t["name"] == tool_name), None)
+    if not tool:
+        raise ValueError(f"未知的工具: {tool_name}")
+    
+    url = f"{BASE_URL}{tool['endpoint']}"
+    if tool["method"] == "GET":
+        return requests.get(url, params=kwargs).json()
+    else:
+        return requests.post(url, json=kwargs).json()
+
+# 3. 智能体闭环场景演示：
+# 场景目标：AI 感知设备 -> 自动开启 COM3 -> 抓取最新日志 -> 若有异常自动下发排障指令
+print("\n--- 智能体自主执行流程 ---")
+
+# Step A: 查询可用设备
+ports = execute_tool("list_ports")
+print("1. 识别到端口:", [p["port_name"] for p in ports])
+
+# Step B: 确保目标设备已连接
+execute_tool("open_port", port_name="COM3", baud_rate=115200)
+
+# Step C: 拉取最新 20 条时序日志
+logs = execute_tool("get_history", ports="COM3", tail=20)
+print(f"2. 获取到 {len(logs)} 条实时日志")
+
+# Step D: 大模型执行排障指令并同步获取干净结果 (单次往返，极度省 Token)
+res = execute_tool("exec_command", port_id="COM3", command="dmesg | tail -n 10", timeout_ms=3000)
+print(f"3. 命令执行耗时 {res.get('duration_ms')}ms，直接获取纯净标准输出:\n{res.get('output')}")</code></pre>
+            </div>
+          </div>
+
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">🐍 示例 1: RESTful 快速巡检模式（获取最近日志 -> AI 分析 -> 自动下发指令）</span>
+              <button class="btn-api-action btn-copy-code" id="btnCopyPyRest">📋 复制代码</button>
+            </div>
+            <div class="api-card-body">
+              <pre class="api-code-snippet"><code id="codePyRest">import requests
+import json
+
+BASE_URL = "http://127.0.0.1:8080"
+
+# 1. 获取所有可用端口
+ports = requests.get(f"{BASE_URL}/api/ports").json()
+print("感知到的端口列表:", [p["port_name"] for p in ports])
+
+# 2. 拉取 COM1_SOC 最近 30 条时序日志
+logs = requests.get(f"{BASE_URL}/api/history", params={"ports": "COM1_SOC", "tail": 30}).json()
+print(f"成功获取 {len(logs)} 条日志")
+
+# 3. 模拟 AI 规则与大模型意图研判
+has_error = any("panic" in log["text"].lower() or "fail" in log["text"].lower() for log in logs)
+
+if has_error:
+    print("🚨 发现潜在故障，下发诊断指令...")
+    # 下发排障命令 (标定 source 为 ai_tx，前端界面将清晰展示为 AI 操作)
+    payload = {
+        "port_id": "COM1_SOC",
+        "command": "dmesg -T | tail -n 20",
+        "source": "ai_tx"
+    }
+    resp = requests.post(f"{BASE_URL}/api/ports/send", json=payload)
+    print("下发结果:", resp.json())
+else:
+    print("✅ 系统运行健康")</code></pre>
+            </div>
+          </div>
+
+          <div class="api-card">
+            <div class="api-card-header">
+              <span class="api-path">⚡ 示例 2: WebSocket 实时流监听 Agent（常驻守护进程）</span>
+              <button class="btn-api-action btn-copy-code" id="btnCopyPyWs">📋 复制代码</button>
+            </div>
+            <div class="api-card-body">
+              <pre class="api-code-snippet"><code id="codePyWs">import asyncio
+import json
+import websockets
+
+WS_URL = "ws://127.0.0.1:8080/ws"
+
+async def ai_serial_monitor():
+    async with websockets.connect(WS_URL) as ws:
+        print("🔗 成功连接到 serialAI WebSocket 实时流")
+        
+        # 订阅需要监控的端口
+        await ws.send(json.dumps({
+            "type": "subscribe",
+            "ports": ["COM1_SOC", "COM2_MCU"]
+        }))
+        
+        # 实时监听串口流
+        async for message in ws:
+            event = json.loads(message)
+            if event.get("type") == "event":
+                port = event.get("port_id")
+                text = event.get("text", "")
+                source = event.get("source")
+                
+                # 仅对设备原始输出进行分析，避开自己的回显
+                if source == "device_rx":
+                    if "HardFault" in text or "Kernel panic" in text:
+                        print(f"🔥 [{port}] 捕获严重崩溃！立即触发自愈机制...")
+                        # 自动下发重启或现场抓取指令
+                        await ws.send(json.dumps({
+                            "type": "send",
+                            "port_id": port,
+                            "command": "reboot",
+                            "source": "ai_tx"
+                        }))
+
+if __name__ == "__main__":
+    asyncio.run(ai_serial_monitor())</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <span class="footer-tip">💡 服务端运行地址: <code class="mono-badge">http://127.0.0.1:8080</code> | 全接口支持 CORS 跨域调用与 JSON 解析</span>
+        <button class="btn btn-primary" id="btnDoneApiDocModal">完成并关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 自定义快捷指令管理 Modal -->
+  <div class="modal-overlay hidden" id="quickCmdModal">
+    <div class="modal-card quick-cmd-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h3>⚡ 自定义快捷指令管理</h3>
+          <span class="modal-subtitle">配置右下角快捷指令，点击即在当前活跃终端直接执行，支持 Linux、Busybox 及各类 MCU 调试指令</span>
+        </div>
+        <button class="modal-close-btn" id="btnCloseQuickCmdModal" title="关闭">✕</button>
+      </div>
+
+      <div class="modal-body quick-cmd-modal-body">
+        <!-- 区域 1: 添加/编辑指令表单 -->
+        <section class="modal-section qc-form-section">
+          <div class="section-title-row">
+            <h4 id="qcFormTitle">➕ 添加新快捷指令</h4>
+            <span class="section-hint">点击按钮时直接发送给当前活跃终端窗口</span>
+          </div>
+          <div class="qc-edit-grid">
+            <div class="form-group flex-1">
+              <label for="qcInputLabel">按钮显示标签 (Label):</label>
+              <input type="text" id="qcInputLabel" placeholder="如: ps 或 查看进程" maxlength="16" />
+            </div>
+            <div class="form-group flex-2">
+              <label for="qcInputCmd">执行命令内容 (Command):</label>
+              <input type="text" id="qcInputCmd" placeholder="如: ps -ef、dmesg | tail -n 25 或 reboot" />
+            </div>
+            <div class="form-group qc-checkbox-group">
+              <label class="qc-checkbox-label">
+                <input type="checkbox" id="qcInputAutoEnter" checked />
+                <span>自动追加回车 (Enter \r)</span>
+              </label>
+              <label class="qc-checkbox-label" style="margin-left: 14px;">
+                <input type="checkbox" id="qcInputIsHex" />
+                <span>十六进制 (HEX) 发送</span>
+              </label>
+            </div>
+            <div class="qc-form-actions">
+              <button class="btn btn-primary btn-sm" id="btnSaveQuickCmd">➕ 添加指令</button>
+              <button class="btn btn-secondary btn-sm hidden" id="btnCancelEditQuickCmd">取消编辑</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 区域 2: 常用预设快捷导入 -->
+        <section class="modal-section qc-presets-section">
+          <div class="section-title-row">
+            <h4>💡 常用系统与调试预设 (点击一键导入)</h4>
+            <span class="section-hint">点击任意预设即可直接添加到右下角指令列表中</span>
+          </div>
+          <div class="qc-template-chips" id="qcTemplateChips"></div>
+        </section>
+
+        <!-- 区域 3: 已配置的快捷指令列表 -->
+        <section class="modal-section qc-list-section">
+          <div class="section-title-row">
+            <h4>📋 当前已配置指令 (<span id="qcCountDisplay">0</span> 个)</h4>
+            <span class="section-hint">支持在列表中直接试跑、编辑、上下调整顺序或删除</span>
+          </div>
+          <div class="qc-table-wrapper">
+            <table class="qc-table">
+              <thead>
+                <tr>
+                  <th style="width: 110px;">按钮标签</th>
+                  <th>执行命令</th>
+                  <th style="width: 70px; text-align: center;">类型</th>
+                  <th style="width: 80px; text-align: center;">自动回车</th>
+                  <th style="width: 190px; text-align: right;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="qcTableBody"></tbody>
+            </table>
+            <div class="qc-empty-state hidden" id="qcEmptyState">
+              <span>暂无自定义快捷指令，可在上方添加或导入常用预设</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-secondary btn-sm" id="btnResetQuickCmds" title="恢复内置默认快捷指令预设">🔄 恢复默认预设</button>
+        <span class="footer-tip" style="margin-left: 12px;">提示：右下角的指令按钮支持「右键点击」快速调出此管理弹窗并编辑。</span>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary" id="btnDoneQuickCmdModal">完成并保存</button>
+      </div>
+    </div>
+  </div>
+
+
+  <script src="xterm.js"></script>
+  <script src="xterm-addon-fit.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
