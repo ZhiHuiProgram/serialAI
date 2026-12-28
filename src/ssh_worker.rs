@@ -4,7 +4,7 @@ use russh::keys::PublicKeyOrCertificate;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 
 struct ClientHandler;
 
@@ -27,7 +27,10 @@ pub async fn spawn_ssh_worker(
     username: String,
     password: Option<String>,
     mut tx_rx: mpsc::Receiver<PortCommand>,
-    cancel: Arc<Notify>,
+    cancel_tx: Arc<watch::Sender<bool>>,
+    mut cancel_rx: watch::Receiver<bool>,
+    ports: Arc<RwLock<std::collections::HashMap<String, crate::port_manager::PortHandle>>>,
+    ports_version_tx: watch::Sender<u64>,
     counter: Arc<AtomicU64>,
     ring_buffer: Arc<RwLock<VecDeque<SerialEvent>>>,
     broadcast_tx: broadcast::Sender<SerialEvent>,
@@ -101,9 +104,14 @@ pub async fn spawn_ssh_worker(
         let mut flush_timer = tokio::time::interval(tokio::time::Duration::from_millis(50));
 
         loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = cancel.notified() => {
-                    break;
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        break;
+                    }
                 }
                 msg = channel.wait() => {
                     match msg {
@@ -170,7 +178,20 @@ pub async fn spawn_ssh_worker(
             }
         }
 
-        // 会话断开处理
+        // 会话断开处理：仅当当前注册项仍对应本协程的 cancel 令牌时自动从活跃表移除并通知前端
+        let mut removed = false;
+        {
+            let mut map = ports.write().await;
+            if let Some(entry) = map.get(&port_name) {
+                if Arc::ptr_eq(&entry.cancel_tx, &cancel_tx) {
+                    map.remove(&port_name);
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            PortManager::notify_ports_changed_tx(&ports_version_tx);
+        }
         let _ = channel.close().await;
         PortManager::push_event(
             &counter,

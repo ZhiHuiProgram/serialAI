@@ -1,10 +1,10 @@
 use crate::models::{MessageSource, PortCommand, PortInfo, SerialEvent};
 use chrono::Local;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio_serial::SerialPortBuilderExt;
 
 #[derive(Clone, Debug)]
@@ -41,6 +41,38 @@ impl PortBacklog {
         out
     }
 
+    pub fn get_tail(&self, max_bytes: usize) -> String {
+        if self.total_bytes <= max_bytes {
+            return self.get_all();
+        }
+        let mut remaining = max_bytes;
+        let mut tail_slices: Vec<&str> = Vec::new();
+        for c in self.chunks.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            if c.len() <= remaining {
+                tail_slices.push(c.as_str());
+                remaining -= c.len();
+            } else {
+                let mut start = c.len() - remaining;
+                while start < c.len() && !c.is_char_boundary(start) {
+                    start += 1;
+                }
+                if start < c.len() {
+                    tail_slices.push(&c[start..]);
+                }
+                break;
+            }
+        }
+        let total_len: usize = tail_slices.iter().map(|s| s.len()).sum();
+        let mut out = String::with_capacity(total_len);
+        for s in tail_slices.into_iter().rev() {
+            out.push_str(s);
+        }
+        out
+    }
+
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.total_bytes = 0;
@@ -53,31 +85,53 @@ pub struct PortHandle {
     pub is_mock: bool,
     pub baud_rate: u32,
     pub tx_sender: mpsc::Sender<PortCommand>,
-    pub cancel_notify: Arc<Notify>,
+    pub cancel_tx: Arc<watch::Sender<bool>>,
+    pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub ssh_username: Option<String>,
 }
 
 pub struct PortManager {
     ports: Arc<RwLock<HashMap<String, PortHandle>>>,
+    opening_ports: Arc<RwLock<HashSet<String>>>,
+    ports_version_tx: watch::Sender<u64>,
     global_broadcast: broadcast::Sender<SerialEvent>,
     ring_buffer: Arc<RwLock<VecDeque<SerialEvent>>>,
     max_history: usize,
     counter: Arc<AtomicU64>,
     terminal_backlogs: Arc<RwLock<HashMap<String, PortBacklog>>>,
     exec_mutexes: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PortManager {
     pub fn new(max_history: usize) -> Self {
         let (tx, _rx) = broadcast::channel(4096);
+        let (ports_version_tx, _ports_version_rx) = watch::channel(0u64);
         Self {
             ports: Arc::new(RwLock::new(HashMap::new())),
+            opening_ports: Arc::new(RwLock::new(HashSet::new())),
+            ports_version_tx,
             global_broadcast: tx,
             ring_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(max_history))),
             max_history,
             counter: Arc::new(AtomicU64::new(1)),
             terminal_backlogs: Arc::new(RwLock::new(HashMap::new())),
             exec_mutexes: Arc::new(RwLock::new(HashMap::new())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn subscribe_ports_changed(&self) -> watch::Receiver<u64> {
+        self.ports_version_tx.subscribe()
+    }
+
+    pub fn notify_ports_changed(&self) {
+        Self::notify_ports_changed_tx(&self.ports_version_tx);
+    }
+
+    pub fn notify_ports_changed_tx(tx: &watch::Sender<u64>) {
+        tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// 获取指定端口的终端历史回放数据 (ANSI 原始流)
@@ -86,7 +140,21 @@ impl PortManager {
         map.get(port_id).map(|b| b.get_all())
     }
 
+    /// 获取所有处于开启状态端口的终端历史回放数据 (尾部截断版，避免建连全量推爆 WebView)
+    pub async fn get_all_terminal_backlogs_tail(&self, max_bytes_per_port: usize) -> HashMap<String, String> {
+        let map = self.terminal_backlogs.read().await;
+        let mut res = HashMap::with_capacity(map.len());
+        for (k, v) in map.iter() {
+            let data = v.get_tail(max_bytes_per_port);
+            if !data.is_empty() {
+                res.insert(k.clone(), data);
+            }
+        }
+        res
+    }
+
     /// 获取所有处于开启状态端口的终端历史回放数据
+    #[allow(dead_code)]
     pub async fn get_all_terminal_backlogs(&self) -> HashMap<String, String> {
         let map = self.terminal_backlogs.read().await;
         let mut res = HashMap::with_capacity(map.len());
@@ -97,6 +165,16 @@ impl PortManager {
             }
         }
         res
+    }
+
+    /// 优雅关闭所有活跃连接（不修改 config.json，确保下次启动时能恢复已开启设备）
+    pub async fn shutdown_all_ports(&self) {
+        let mut ports = self.ports.write().await;
+        for (_, handle) in ports.drain() {
+            let _ = handle.cancel_tx.send(true);
+        }
+        drop(ports);
+        self.notify_ports_changed();
     }
 
     /// 清空指定端口的终端回放缓存（若 port_id 为 ALL 则清空所有端口）
@@ -139,11 +217,18 @@ impl PortManager {
         Self::read_config().await.ssh_sessions
     }
 
-    /// 持久化配置到统一 config.json
+    /// 持久化配置到统一 config.json（先写临时文件再原子重命名，防并发写损）
     pub async fn save_config(&self, config: &crate::models::AppConfig) -> Result<(), String> {
         let path = Self::config_path();
         let json = serde_json::to_string_pretty(config)
             .map_err(|e| format!("序列化配置失败: {}", e))?;
+        let tmp_path = path.with_extension("json.tmp");
+        if tokio::fs::write(&tmp_path, &json).await.is_ok() {
+            if tokio::fs::rename(&tmp_path, &path).await.is_ok() {
+                return Ok(());
+            }
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
         tokio::fs::write(&path, json)
             .await
             .map_err(|e| format!("写入配置文件 {} 失败: {}", path.display(), e))?;
@@ -164,6 +249,7 @@ impl PortManager {
 
     /// 获取快捷指令列表（优先从 config.json 读取，若为空则返回默认并写入初始配置）
     pub async fn get_quick_commands(&self) -> Vec<crate::models::QuickCommandItem> {
+        let _cfg_guard = self.config_lock.lock().await;
         let cfg = Self::read_config().await;
         if !cfg.quick_commands.is_empty() {
             cfg.quick_commands
@@ -178,6 +264,7 @@ impl PortManager {
 
     /// 保存快捷指令到 config.json
     pub async fn save_quick_commands(&self, cmds: Vec<crate::models::QuickCommandItem>) -> Result<(), String> {
+        let _cfg_guard = self.config_lock.lock().await;
         let mut cfg = Self::read_config().await;
         cfg.quick_commands = cmds;
         self.save_config(&cfg).await
@@ -185,6 +272,7 @@ impl PortManager {
 
     /// 添加候选设备/会话到配置池（默认处于未连接状态 enabled = false）
     pub async fn add_candidate(&self, req: crate::models::AddCandidateRequest) -> Result<(), String> {
+        let _cfg_guard = self.config_lock.lock().await;
         let mut cfg = Self::read_config().await;
         if req.is_ssh == Some(true) {
             let host = req.host.ok_or_else(|| "SSH 主机 IP 不能为空".to_string())?;
@@ -223,7 +311,11 @@ impl PortManager {
                 });
             }
         }
-        self.save_config(&cfg).await
+        let res = self.save_config(&cfg).await;
+        if res.is_ok() {
+            self.notify_ports_changed();
+        }
+        res
     }
 
     /// 从设备池彻底移除设备
@@ -231,45 +323,68 @@ impl PortManager {
         // 如果当前处于打开状态，先关闭它
         let _ = self.close_port(port_name).await;
 
+        let _cfg_guard = self.config_lock.lock().await;
         let mut cfg = Self::read_config().await;
+        let was_mock = port_name == "COM1_SOC"
+            || port_name == "COM2_MCU"
+            || cfg.ports.iter().any(|p| p.port_name == port_name && p.is_mock);
+        if was_mock {
+            cfg.auto_mock = false;
+        }
         cfg.ports.retain(|p| p.port_name != port_name);
         cfg.ssh_sessions.retain(|s| {
             s.alias.as_deref() != Some(port_name) && format!("SSH:{}", s.host) != port_name
         });
-        self.save_config(&cfg).await
+        let res = self.save_config(&cfg).await;
+        if res.is_ok() {
+            self.notify_ports_changed();
+        }
+        res
     }
 
-    /// 启动时加载保存的配置并自动重连已保存设备
-    pub async fn load_saved_config_and_connect(&self) {
+    /// 启动时加载保存的配置并并发自动重连已保存设备（单个驱动卡顿不再阻塞其他串口或 SSH）
+    pub async fn load_saved_config_and_connect(self: &Arc<Self>) {
         let path = Self::config_path();
         if path.exists() {
             let cfg = Self::read_config().await;
             println!("[Config] 发现历史持久化配置 {} (auto_mock={}, 已存硬件端口={})", path.display(), cfg.auto_mock, cfg.ports.len());
 
-            // 1. 如果历史配置中开启了模拟串口，则开启模拟串口
+            // 1. 如果历史配置中开启了模拟串口，则并发开启模拟串口
             if cfg.auto_mock {
                 println!("[Config] 恢复模拟演示串口 COM1_SOC & COM2_MCU...");
-                let _ = self.open_port("COM1_SOC".to_string(), 115200, true).await;
-                let _ = self.open_port("COM2_MCU".to_string(), 115200, true).await;
+                let pm1 = self.clone();
+                tokio::spawn(async move {
+                    let _ = pm1.open_port("COM1_SOC".to_string(), 115200, true).await;
+                });
+                let pm2 = self.clone();
+                tokio::spawn(async move {
+                    let _ = pm2.open_port("COM2_MCU".to_string(), 115200, true).await;
+                });
             }
 
-            // 2. 自动恢复已保存且 enabled == true 的真实硬件串口
+            // 2. 并发自动恢复已保存且 enabled == true 的真实硬件串口
             for p in cfg.ports {
                 if p.enabled && !p.is_mock {
-                    println!("[Config] 自动重连硬件串口 {} @ {}...", p.port_name, p.baud_rate);
-                    if let Err(e) = self.open_port(p.port_name.clone(), p.baud_rate, false).await {
-                        eprintln!("[Config] 提示: 硬件串口 {} 暂未接入或已被占用 ({})", p.port_name, e);
-                    }
+                    let pm = self.clone();
+                    tokio::spawn(async move {
+                        println!("[Config] 自动重连硬件串口 {} @ {}...", p.port_name, p.baud_rate);
+                        if let Err(e) = pm.open_port(p.port_name.clone(), p.baud_rate, false).await {
+                            eprintln!("[Config] 提示: 硬件串口 {} 暂未接入或已被占用 ({})", p.port_name, e);
+                        }
+                    });
                 }
             }
 
-            // 3. 自动恢复已保存且 enabled == true 的 SSH 会话
+            // 3. 并发自动恢复已保存且 enabled == true 的 SSH 会话
             for s in cfg.ssh_sessions {
                 if s.enabled {
-                    println!("[Config] 自动重连 SSH 会话 {}@{}:{}...", s.username, s.host, s.port);
-                    if let Err(e) = self.open_ssh_port(s.alias, s.host.clone(), s.port, s.username, s.password).await {
-                        eprintln!("[Config] 提示: SSH {} 暂无法连接 ({})", s.host, e);
-                    }
+                    let pm = self.clone();
+                    tokio::spawn(async move {
+                        println!("[Config] 自动重连 SSH 会话 {}@{}:{}...", s.username, s.host, s.port);
+                        if let Err(e) = pm.open_ssh_port(s.alias, s.host.clone(), s.port, s.username, s.password).await {
+                            eprintln!("[Config] 提示: SSH {} 暂无法连接 ({})", s.host, e);
+                        }
+                    });
                 }
             }
             return;
@@ -485,11 +600,12 @@ impl PortManager {
         if let Ok(available) = serialport::available_ports() {
             for p in available {
                 let is_open = active_ports.contains_key(&p.port_name);
-                let in_cfg = cfg.ports.iter().any(|cp| cp.port_name == p.port_name);
-                let is_candidate = is_open || in_cfg;
+                let saved_cfg = cfg.ports.iter().find(|cp| cp.port_name == p.port_name);
+                let is_candidate = is_open || saved_cfg.is_some();
                 let baud = active_ports
                     .get(&p.port_name)
                     .map(|h| h.baud_rate)
+                    .or_else(|| saved_cfg.map(|cp| cp.baud_rate))
                     .unwrap_or(115200);
                 let is_mock = active_ports
                     .get(&p.port_name)
@@ -514,6 +630,9 @@ impl PortManager {
                     is_mock,
                     description: desc,
                     is_candidate,
+                    ssh_host: None,
+                    ssh_port: None,
+                    ssh_username: None,
                 });
             }
         }
@@ -521,7 +640,7 @@ impl PortManager {
         // 2. 补齐虚拟/测试端口与 SSH 远程连接（不在物理串口枚举列表中）
         for (name, handle) in active_ports.iter() {
             if !result.iter().any(|p| &p.port_name == name) {
-                let desc = if name.starts_with("SSH") {
+                let desc = if handle.ssh_host.is_some() || name.starts_with("SSH") {
                     format!("SSH Remote Terminal (Port {})", handle.baud_rate)
                 } else if handle.is_mock {
                     "Virtual AI Simulation Port".to_string()
@@ -535,6 +654,9 @@ impl PortManager {
                     is_mock: handle.is_mock,
                     description: desc,
                     is_candidate: true,
+                    ssh_host: handle.ssh_host.clone(),
+                    ssh_port: handle.ssh_port,
+                    ssh_username: handle.ssh_username.clone(),
                 });
             }
         }
@@ -549,6 +671,9 @@ impl PortManager {
                     is_mock: p.is_mock,
                     description: "已配置的候选串口 (未连接)".to_string(),
                     is_candidate: true,
+                    ssh_host: None,
+                    ssh_port: None,
+                    ssh_username: None,
                 });
             }
         }
@@ -562,6 +687,9 @@ impl PortManager {
                     is_mock: false,
                     description: format!("SSH 会话 {}@{}:{} (未连接)", s.username, s.host, s.port),
                     is_candidate: true,
+                    ssh_host: Some(s.host),
+                    ssh_port: Some(s.port),
+                    ssh_username: Some(s.username),
                 });
             }
         }
@@ -569,103 +697,132 @@ impl PortManager {
         result
     }
 
-    /// 打开指定端口（真实硬件或模拟端口）
+    /// 打开指定端口（真实硬件或模拟端口，带防重入保护）
     pub async fn open_port(
         &self,
         port_name: String,
         baud_rate: u32,
         is_mock: bool,
     ) -> Result<(), String> {
-        let mut ports = self.ports.write().await;
-        if ports.contains_key(&port_name) {
-            return Err(format!("端口 {} 已处于开启状态", port_name));
+        {
+            let ports = self.ports.read().await;
+            if ports.contains_key(&port_name) {
+                return Err(format!("端口 {} 已处于开启状态", port_name));
+            }
+        }
+        {
+            let mut opening = self.opening_ports.write().await;
+            if !opening.insert(port_name.clone()) {
+                return Err(format!("端口 {} 正在连接中，请稍候", port_name));
+            }
         }
 
-        let (tx_sender, rx_receiver) = mpsc::channel::<PortCommand>(256);
-        let cancel_notify = Arc::new(Notify::new());
+        let res: Result<(), String> = async {
+            let (tx_sender, rx_receiver) = mpsc::channel::<PortCommand>(256);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let cancel_tx = Arc::new(cancel_tx);
 
-        if is_mock {
-            // 启动虚拟模拟端口协程
-            Self::spawn_mock_worker(
-                port_name.clone(),
-                rx_receiver,
-                cancel_notify.clone(),
-                self.counter.clone(),
-                self.ring_buffer.clone(),
-                self.global_broadcast.clone(),
-                self.max_history,
-                self.terminal_backlogs.clone(),
-            );
-        } else {
-            // 启动真实硬件串口协程
-            Self::spawn_hardware_worker(
-                port_name.clone(),
-                baud_rate,
-                rx_receiver,
-                cancel_notify.clone(),
-                self.counter.clone(),
-                self.ring_buffer.clone(),
-                self.global_broadcast.clone(),
-                self.max_history,
-                self.terminal_backlogs.clone(),
-            )
-            .await?;
-        }
+            if is_mock {
+                // 启动虚拟模拟端口协程
+                Self::spawn_mock_worker(
+                    port_name.clone(),
+                    rx_receiver,
+                    cancel_rx,
+                    self.counter.clone(),
+                    self.ring_buffer.clone(),
+                    self.global_broadcast.clone(),
+                    self.max_history,
+                    self.terminal_backlogs.clone(),
+                );
+            } else {
+                // 启动真实硬件串口协程（不持有全局写锁，阻塞打开放到 spawn_blocking）
+                Self::spawn_hardware_worker(
+                    port_name.clone(),
+                    baud_rate,
+                    rx_receiver,
+                    cancel_tx.clone(),
+                    cancel_rx,
+                    self.ports.clone(),
+                    self.ports_version_tx.clone(),
+                    self.counter.clone(),
+                    self.ring_buffer.clone(),
+                    self.global_broadcast.clone(),
+                    self.max_history,
+                    self.terminal_backlogs.clone(),
+                )
+                .await?;
+            }
 
-        ports.insert(
-            port_name.clone(),
-            PortHandle {
-                port_name: port_name.clone(),
-                is_mock,
-                baud_rate,
-                tx_sender,
-                cancel_notify,
-            },
-        );
+            {
+                let mut ports = self.ports.write().await;
+                if ports.contains_key(&port_name) {
+                    let _ = cancel_tx.send(true);
+                    return Err(format!("端口 {} 已处于开启状态", port_name));
+                }
+                ports.insert(
+                    port_name.clone(),
+                    PortHandle {
+                        port_name: port_name.clone(),
+                        is_mock,
+                        baud_rate,
+                        tx_sender,
+                        cancel_tx,
+                        ssh_host: None,
+                        ssh_port: None,
+                        ssh_username: None,
+                    },
+                );
+            }
 
-        // 发送系统提示
-        let counter = self.counter.clone();
-        let ring = self.ring_buffer.clone();
-        let bcast = self.global_broadcast.clone();
-        let backlogs = self.terminal_backlogs.clone();
-        let max_h = self.max_history;
-        let port_clone = port_name.clone();
-        tokio::spawn(async move {
-            Self::push_event(
-                &counter,
-                &ring,
-                &bcast,
-                max_h,
-                &backlogs,
-                &port_clone,
-                MessageSource::System,
-                format!("端口 {} 已成功打开 (波特率: {})", port_clone, baud_rate),
-            )
-            .await;
-        });
+            self.notify_ports_changed();
 
-        drop(ports);
-
-        // 更新 config.json 中的 enabled 状态为 true
-        let mut cfg = Self::read_config().await;
-        if let Some(existing) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
-            existing.enabled = true;
-            existing.baud_rate = baud_rate;
-            existing.is_mock = is_mock;
-        } else {
-            cfg.ports.push(crate::models::SavedPortConfig {
-                port_name: port_name.clone(),
-                baud_rate,
-                is_mock,
-                enabled: true,
+            // 发送系统提示
+            let counter = self.counter.clone();
+            let ring = self.ring_buffer.clone();
+            let bcast = self.global_broadcast.clone();
+            let backlogs = self.terminal_backlogs.clone();
+            let max_h = self.max_history;
+            let port_clone = port_name.clone();
+            tokio::spawn(async move {
+                Self::push_event(
+                    &counter,
+                    &ring,
+                    &bcast,
+                    max_h,
+                    &backlogs,
+                    &port_clone,
+                    MessageSource::System,
+                    format!("端口 {} 已成功打开 (波特率: {})", port_clone, baud_rate),
+                )
+                .await;
             });
-        }
-        let _ = self.save_config(&cfg).await;
 
-        Ok(())
+            // 更新 config.json 中的 enabled 状态为 true
+            let _cfg_guard = self.config_lock.lock().await;
+            let mut cfg = Self::read_config().await;
+            if let Some(existing) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
+                existing.enabled = true;
+                existing.baud_rate = baud_rate;
+                existing.is_mock = is_mock;
+            } else {
+                cfg.ports.push(crate::models::SavedPortConfig {
+                    port_name: port_name.clone(),
+                    baud_rate,
+                    is_mock,
+                    enabled: true,
+                });
+            }
+            let _ = self.save_config(&cfg).await;
+
+            Ok(())
+        }
+        .await;
+
+        self.opening_ports.write().await.remove(&port_name);
+        res
     }
 
-    /// 打开 SSH 远程终端端口
+    /// 打开 SSH 远程终端端口（带防重入保护）
     pub async fn open_ssh_port(
         &self,
         name: Option<String>,
@@ -679,84 +836,119 @@ impl PortManager {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("SSH:{}", host));
 
-        let mut ports = self.ports.write().await;
-        if ports.contains_key(&port_name) {
-            return Err(format!("连接或端口 {} 已处于开启状态", port_name));
-        }
-
-        let (tx_sender, rx_receiver) = mpsc::channel::<PortCommand>(256);
-        let cancel_notify = Arc::new(Notify::new());
-
-        // 如果未传入密码，自动从已存配置查找之前保存的密码
-        let mut cfg = Self::read_config().await;
-        let final_password = if password.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
-            password
-        } else {
-            cfg.ssh_sessions
-                .iter()
-                .find(|s| s.host == host || s.alias.as_deref() == Some(&port_name))
-                .and_then(|s| s.password.clone())
-        };
-
-        // 启动 SSH 客户端协程
-        crate::ssh_worker::spawn_ssh_worker(
-            port_name.clone(),
-            host.clone(),
-            port,
-            username.clone(),
-            final_password.clone(),
-            rx_receiver,
-            cancel_notify.clone(),
-            self.counter.clone(),
-            self.ring_buffer.clone(),
-            self.global_broadcast.clone(),
-            self.max_history,
-            self.terminal_backlogs.clone(),
-        )
-        .await?;
-
-        ports.insert(
-            port_name.clone(),
-            PortHandle {
-                port_name: port_name.clone(),
-                is_mock: false,
-                baud_rate: port as u32,
-                tx_sender,
-                cancel_notify,
-            },
-        );
-
-        drop(ports);
-
-        // 记录 SSH 会话至持久化配置并标记 enabled = true
-        if let Some(existing) = cfg.ssh_sessions.iter_mut().find(|s| s.host == host || s.alias.as_deref() == Some(&port_name)) {
-            existing.alias = Some(port_name.clone());
-            existing.port = port;
-            existing.username = username.clone();
-            if final_password.is_some() {
-                existing.password = final_password;
+        {
+            let ports = self.ports.read().await;
+            if ports.contains_key(&port_name) {
+                return Err(format!("连接或端口 {} 已处于开启状态", port_name));
             }
-            existing.enabled = true;
-        } else {
-            cfg.ssh_sessions.push(crate::models::SavedSshConfig {
-                alias: Some(port_name.clone()),
-                host,
-                port,
-                username,
-                password: final_password,
-                enabled: true,
-            });
         }
-        let _ = self.save_config(&cfg).await;
+        {
+            let mut opening = self.opening_ports.write().await;
+            if !opening.insert(port_name.clone()) {
+                return Err(format!("SSH 会话 {} 正在连接中，请稍候", port_name));
+            }
+        }
 
-        Ok(port_name)
+        let res: Result<String, String> = async {
+            let (tx_sender, rx_receiver) = mpsc::channel::<PortCommand>(256);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let cancel_tx = Arc::new(cancel_tx);
+
+            // 如果未传入密码，自动从已存配置查找之前保存的密码（不持有全局 ports 写锁）
+            let final_password = if password.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+                password
+            } else {
+                let cfg = Self::read_config().await;
+                cfg.ssh_sessions
+                    .iter()
+                    .find(|s| s.host == host || s.alias.as_deref() == Some(&port_name))
+                    .and_then(|s| s.password.clone())
+            };
+
+            // 启动 SSH 客户端协程（网络连接与握手期间不持有任何锁，避免拖死整个服务）
+            crate::ssh_worker::spawn_ssh_worker(
+                port_name.clone(),
+                host.clone(),
+                port,
+                username.clone(),
+                final_password.clone(),
+                rx_receiver,
+                cancel_tx.clone(),
+                cancel_rx,
+                self.ports.clone(),
+                self.ports_version_tx.clone(),
+                self.counter.clone(),
+                self.ring_buffer.clone(),
+                self.global_broadcast.clone(),
+                self.max_history,
+                self.terminal_backlogs.clone(),
+            )
+            .await?;
+
+            {
+                let mut ports = self.ports.write().await;
+                if ports.contains_key(&port_name) {
+                    let _ = cancel_tx.send(true);
+                    return Err(format!("连接或端口 {} 已处于开启状态", port_name));
+                }
+                ports.insert(
+                    port_name.clone(),
+                    PortHandle {
+                        port_name: port_name.clone(),
+                        is_mock: false,
+                        baud_rate: port as u32,
+                        tx_sender,
+                        cancel_tx,
+                        ssh_host: Some(host.clone()),
+                        ssh_port: Some(port),
+                        ssh_username: Some(username.clone()),
+                    },
+                );
+            }
+
+            self.notify_ports_changed();
+
+            // 记录 SSH 会话至持久化配置并标记 enabled = true
+            let _cfg_guard = self.config_lock.lock().await;
+            let mut cfg = Self::read_config().await;
+            if let Some(existing) = cfg.ssh_sessions.iter_mut().find(|s| s.host == host || s.alias.as_deref() == Some(&port_name)) {
+                existing.alias = Some(port_name.clone());
+                existing.port = port;
+                existing.username = username.clone();
+                if final_password.is_some() {
+                    existing.password = final_password;
+                }
+                existing.enabled = true;
+            } else {
+                cfg.ssh_sessions.push(crate::models::SavedSshConfig {
+                    alias: Some(port_name.clone()),
+                    host,
+                    port,
+                    username,
+                    password: final_password,
+                    enabled: true,
+                });
+            }
+            let _ = self.save_config(&cfg).await;
+
+            Ok(port_name.clone())
+        }
+        .await;
+
+        self.opening_ports.write().await.remove(&port_name);
+        res
     }
 
     /// 关闭端口
     pub async fn close_port(&self, port_name: &str) -> Result<(), String> {
-        let mut ports = self.ports.write().await;
-        if let Some(handle) = ports.remove(port_name) {
-            handle.cancel_notify.notify_waiters();
+        let removed_handle = {
+            let mut ports = self.ports.write().await;
+            ports.remove(port_name)
+        };
+
+        let was_mock_handle = removed_handle.as_ref().map(|h| h.is_mock).unwrap_or(false);
+        if let Some(handle) = removed_handle {
+            let _ = handle.cancel_tx.send(true);
             let counter = self.counter.clone();
             let ring = self.ring_buffer.clone();
             let bcast = self.global_broadcast.clone();
@@ -777,32 +969,28 @@ impl PortManager {
                 )
                 .await;
             });
-
-            drop(ports);
-
-            // 更新持久化配置中的 enabled = false，保留设备在候选池中！
-            let mut cfg = Self::read_config().await;
-            if let Some(p) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
-                p.enabled = false;
-            }
-            if let Some(s) = cfg.ssh_sessions.iter_mut().find(|s| s.alias.as_deref() == Some(port_name) || format!("SSH:{}", s.host) == port_name) {
-                s.enabled = false;
-            }
-            let _ = self.save_config(&cfg).await;
-
-            Ok(())
-        } else {
-            // 如果不在 active_ports 中，但可能在 config.json 中，确保也设为 false
-            let mut cfg = Self::read_config().await;
-            if let Some(p) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
-                p.enabled = false;
-            }
-            if let Some(s) = cfg.ssh_sessions.iter_mut().find(|s| s.alias.as_deref() == Some(port_name) || format!("SSH:{}", s.host) == port_name) {
-                s.enabled = false;
-            }
-            let _ = self.save_config(&cfg).await;
-            Ok(())
         }
+
+        // 更新持久化配置中的 enabled = false，保留设备在候选池中！
+        let _cfg_guard = self.config_lock.lock().await;
+        let mut cfg = Self::read_config().await;
+        let is_mock_port = was_mock_handle
+            || port_name == "COM1_SOC"
+            || port_name == "COM2_MCU"
+            || cfg.ports.iter().any(|p| p.port_name == port_name && p.is_mock);
+        if is_mock_port {
+            cfg.auto_mock = false;
+        }
+        if let Some(p) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
+            p.enabled = false;
+        }
+        if let Some(s) = cfg.ssh_sessions.iter_mut().find(|s| s.alias.as_deref() == Some(port_name) || format!("SSH:{}", s.host) == port_name) {
+            s.enabled = false;
+        }
+        let _ = self.save_config(&cfg).await;
+        drop(_cfg_guard);
+        self.notify_ports_changed();
+        Ok(())
     }
 
     /// 向指定端口发送指令（并自动向所有客户端全网广播回显）
@@ -927,13 +1115,15 @@ impl PortManager {
         self.send_command(&req.port_id, req.command.clone(), MessageSource::AiTx)
             .await?;
 
-        // 5. 持续捕获设备返回的输出，直到识别到提示符、或输出静默、或达到超时
+        // 5. 持续捕获设备返回的输出，直到识别到提示符、或输出静默、或达到超时/输出上限
+        const MAX_EXEC_OUTPUT_BYTES: usize = 512 * 1024;
         let timeout_duration = tokio::time::Duration::from_millis(req.timeout_ms);
         let silence_duration = tokio::time::Duration::from_millis(req.wait_silence_ms);
 
         let mut accumulated_raw = String::new();
         let mut received_bytes = false;
         let mut completed_by_prompt = false;
+        let mut truncated = false;
 
         let silence_sleep = tokio::time::sleep(silence_duration);
         tokio::pin!(silence_sleep);
@@ -950,6 +1140,11 @@ impl PortManager {
                                 accumulated_raw.push_str(&event.text);
                                 received_bytes = true;
 
+                                if accumulated_raw.len() >= MAX_EXEC_OUTPUT_BYTES {
+                                    truncated = true;
+                                    break;
+                                }
+
                                 // 设备吐出了新字节，重置静默计时器
                                 silence_sleep.as_mut().reset(tokio::time::Instant::now() + silence_duration);
 
@@ -962,7 +1157,7 @@ impl PortManager {
                                 let trimmed_last = plain_last.trim();
 
                                 let is_matched = if let Some(ref pat) = req.prompt_pattern {
-                                    trimmed_last.contains(pat) || accumulated_raw.contains(pat)
+                                    trimmed_last.contains(pat)
                                 } else {
                                     crate::terminal_filter::is_shell_prompt(trimmed_last)
                                 };
@@ -1007,20 +1202,28 @@ impl PortManager {
             accumulated_raw
         };
 
-        let status = if completed_by_prompt || (received_bytes && duration_ms < req.timeout_ms) {
+        let status = if completed_by_prompt || (received_bytes && !truncated && duration_ms < req.timeout_ms) {
             "completed".to_string()
         } else {
             "timeout".to_string()
         };
+        let is_ok = status == "completed";
+        let message = if truncated {
+            Some(format!("输出达到上限 ({} 字节) 已截断", MAX_EXEC_OUTPUT_BYTES))
+        } else if !is_ok {
+            Some("命令执行超时，未收到完整响应".to_string())
+        } else {
+            None
+        };
 
         Ok(crate::models::ExecCommandResponse {
-            success: true,
+            success: is_ok,
             port_id: req.port_id,
             command: req.command,
             output: final_output,
             duration_ms,
             status,
-            message: None,
+            message,
         })
     }
 
@@ -1112,16 +1315,26 @@ impl PortManager {
         port_name: String,
         baud_rate: u32,
         mut tx_rx: mpsc::Receiver<PortCommand>,
-        cancel: Arc<Notify>,
+        cancel_tx: Arc<watch::Sender<bool>>,
+        mut cancel_rx: watch::Receiver<bool>,
+        ports: Arc<RwLock<HashMap<String, PortHandle>>>,
+        ports_version_tx: watch::Sender<u64>,
         counter: Arc<AtomicU64>,
         ring_buffer: Arc<RwLock<VecDeque<SerialEvent>>>,
         broadcast_tx: broadcast::Sender<SerialEvent>,
         max_history: usize,
         terminal_backlogs: Arc<RwLock<HashMap<String, PortBacklog>>>,
     ) -> Result<(), String> {
-        let mut port = tokio_serial::new(&port_name, baud_rate)
-            .open_native_async()
-            .map_err(|e| format!("打开串口 {} 失败: {}", port_name, e))?;
+        // 将可能阻塞的 Windows 驱动打开动作放入 spawn_blocking，防止卡住 Tokio 异步工作线程
+        let rt_handle = tokio::runtime::Handle::current();
+        let port_name_open = port_name.clone();
+        let mut port = tokio::task::spawn_blocking(move || {
+            let _enter = rt_handle.enter();
+            tokio_serial::new(&port_name_open, baud_rate).open_native_async()
+        })
+        .await
+        .map_err(|e| format!("打开串口 {} 线程异常: {}", port_name, e))?
+        .map_err(|e| format!("打开串口 {} 失败: {}", port_name, e))?;
 
         tokio::spawn(async move {
             let (mut reader, mut writer) = tokio::io::split(&mut port);
@@ -1130,9 +1343,14 @@ impl PortManager {
             let mut flush_timer = tokio::time::interval(tokio::time::Duration::from_millis(50));
 
             loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = cancel.notified() => {
-                        break;
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
                     }
                     read_res = reader.read(&mut read_buf) => {
                         match read_res {
@@ -1243,6 +1461,21 @@ impl PortManager {
                     }
                 }
             }
+
+            // 协程退出时自动清理活跃端口句柄（仅匹配当前 cancel 令牌）并通知前端
+            let mut removed = false;
+            {
+                let mut map = ports.write().await;
+                if let Some(entry) = map.get(&port_name) {
+                    if Arc::ptr_eq(&entry.cancel_tx, &cancel_tx) {
+                        map.remove(&port_name);
+                        removed = true;
+                    }
+                }
+            }
+            if removed {
+                Self::notify_ports_changed_tx(&ports_version_tx);
+            }
         });
 
         Ok(())
@@ -1252,7 +1485,7 @@ impl PortManager {
     fn spawn_mock_worker(
         port_name: String,
         mut tx_rx: mpsc::Receiver<PortCommand>,
-        cancel: Arc<Notify>,
+        mut cancel_rx: watch::Receiver<bool>,
         counter: Arc<AtomicU64>,
         ring_buffer: Arc<RwLock<VecDeque<SerialEvent>>>,
         broadcast_tx: broadcast::Sender<SerialEvent>,
@@ -1264,9 +1497,14 @@ impl PortManager {
             let mut tick = 0u64;
 
             loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = cancel.notified() => {
-                        break;
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
                     }
                     _ = interval.tick() => {
                         tick += 1;

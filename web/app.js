@@ -22,9 +22,284 @@
     quickCommands: [],
     portModes: {},           // port_id -> 'text' | 'hex', 默认为普通终端文本模式
     sendIsHex: false,        // 输入框是否勾选十六进制发送
+    theme: 'xiaohei',        // 'xiaohei' | 'obsidian' | 'mocha' | 'light'
+    appearance: {
+      accent: 'auto',
+      wallpaperEnabled: true,
+      wallpaperSource: 'xiaohei', // 'xiaohei' | 'custom' | 'none'
+      wallpaperCustomDataUrl: null,
+      wallpaperOpacity: 55,
+      wallpaperBlur: 0,
+      showMascot: true,
+      termFont: "'Cascadia Mono', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace",
+      termFontSize: 13,
+      termLineHeight: 1.3,
+      termCursorStyle: 'block',
+      termCursorBlink: true,
+    },
   };
 
+  const DEFAULT_APPEARANCE = { ...state.appearance };
   const STORAGE_KEY = 'serialAI_ui_prefs';
+  const UI_PREFS_VERSION = 2;
+
+  // ================= 0a. SVG 图标集与转义工具 =================
+  const ICONS = {
+    globe: '<svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>',
+    plug: '<svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"></path><path d="M9 8V2"></path><path d="M15 8V2"></path><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"></path></svg>',
+    trash: '<svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>',
+    download: '<svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>',
+    refresh: '<svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>',
+    maximize: '<svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>',
+    grid: '<svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="12" y1="3" x2="12" y2="21"></line><line x1="3" y1="12" x2="21" y2="12"></line></svg>',
+    terminal: '<svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>',
+  };
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // ================= 0b. 外观与主题引擎 (罗小黑 / 极夜 / Mocha / 浅色工程) =================
+  const THEME_ORDER = ['xiaohei', 'obsidian', 'mocha', 'light'];
+  const THEME_LABELS = { xiaohei: '罗小黑', obsidian: '极夜', mocha: 'Mocha', light: '浅色' };
+
+  const TERMINAL_THEMES = {
+    xiaohei: {
+      background: '#0c0e11',
+      foreground: '#e8edf2',
+      cursor: '#9ae62e',
+      cursorAccent: '#0c0e11',
+      selectionBackground: 'rgba(154, 230, 46, 0.28)',
+      black: '#1d2229',
+      red: '#f87171',
+      green: '#9ae62e',
+      yellow: '#fbbf24',
+      blue: '#60a5fa',
+      magenta: '#c084fc',
+      cyan: '#34d399',
+      white: '#d4dce4',
+      brightBlack: '#64707c',
+      brightRed: '#fca5a5',
+      brightGreen: '#bef264',
+      brightYellow: '#fde047',
+      brightBlue: '#93c5fd',
+      brightMagenta: '#d8b4fe',
+      brightCyan: '#6ee7b7',
+      brightWhite: '#ffffff',
+    },
+    obsidian: {
+      background: '#0c0d10',
+      foreground: '#e2e6ee',
+      cursor: '#38bdf8',
+      cursorAccent: '#0c0d10',
+      selectionBackground: 'rgba(56, 189, 248, 0.28)',
+      black: '#1f232c',
+      red: '#f87171',
+      green: '#4ade80',
+      yellow: '#fbbf24',
+      blue: '#60a5fa',
+      magenta: '#c084fc',
+      cyan: '#38bdf8',
+      white: '#d4d8e1',
+      brightBlack: '#646e80',
+      brightRed: '#fca5a5',
+      brightGreen: '#86efac',
+      brightYellow: '#fde047',
+      brightBlue: '#93c5fd',
+      brightMagenta: '#d8b4fe',
+      brightCyan: '#7dd3fc',
+      brightWhite: '#ffffff',
+    },
+    mocha: {
+      background: '#11111b',
+      foreground: '#cdd6f4',
+      cursor: '#89b4fa',
+      cursorAccent: '#11111b',
+      selectionBackground: 'rgba(137, 180, 250, 0.28)',
+      black: '#45475a',
+      red: '#f38ba8',
+      green: '#a6e3a1',
+      yellow: '#f9e2af',
+      blue: '#89b4fa',
+      magenta: '#cba6f7',
+      cyan: '#94e2d5',
+      white: '#bac2de',
+      brightBlack: '#585b70',
+      brightRed: '#f38ba8',
+      brightGreen: '#a6e3a1',
+      brightYellow: '#f9e2af',
+      brightBlue: '#89b4fa',
+      brightMagenta: '#f5c2e7',
+      brightCyan: '#89dceb',
+      brightWhite: '#ffffff',
+    },
+    light: {
+      background: '#ffffff',
+      foreground: '#1e293b',
+      cursor: '#0284c7',
+      cursorAccent: '#ffffff',
+      selectionBackground: 'rgba(2, 132, 199, 0.22)',
+      black: '#1e293b',
+      red: '#dc2626',
+      green: '#16a34a',
+      yellow: '#b45309',
+      blue: '#2563eb',
+      magenta: '#9333ea',
+      cyan: '#0891b2',
+      white: '#64748b',
+      brightBlack: '#94a3b8',
+      brightRed: '#ef4444',
+      brightGreen: '#22c55e',
+      brightYellow: '#d97706',
+      brightBlue: '#3b82f6',
+      brightMagenta: '#a855f7',
+      brightCyan: '#06b6d4',
+      brightWhite: '#0f172a',
+    },
+  };
+
+  function hexToRgba(hex, alpha) {
+    if (typeof hex !== 'string') return `rgba(154, 230, 46, ${alpha})`;
+    const clean = hex.replace('#', '');
+    if (clean.length !== 6) return `rgba(154, 230, 46, ${alpha})`;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
+      return `rgba(154, 230, 46, ${alpha})`;
+    }
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function hasActiveWallpaper() {
+    const a = state.appearance;
+    if (!a.wallpaperEnabled) return false;
+    if (a.wallpaperSource === 'xiaohei') return true;
+    if (a.wallpaperSource === 'custom' && a.wallpaperCustomDataUrl) return true;
+    return false;
+  }
+
+  function getTerminalTheme() {
+    const base = { ...(TERMINAL_THEMES[state.theme] || TERMINAL_THEMES.xiaohei) };
+    if (hasActiveWallpaper()) {
+      base.background = 'rgba(0, 0, 0, 0)';
+    }
+    if (state.appearance.accent && state.appearance.accent !== 'auto') {
+      base.cursor = state.appearance.accent;
+      base.selectionBackground = hexToRgba(state.appearance.accent, 0.28);
+    }
+    return base;
+  }
+
+  function syncThemeModalControls() {
+    const a = state.appearance;
+    if (el.themeCardsGrid) {
+      el.themeCardsGrid.querySelectorAll('.theme-card').forEach(card => {
+        card.classList.toggle('active', card.dataset.themeChoice === state.theme);
+      });
+    }
+    if (el.accentSwatches) {
+      el.accentSwatches.querySelectorAll('.accent-swatch').forEach(sw => {
+        sw.classList.toggle('active', sw.dataset.accent.toLowerCase() === String(a.accent || 'auto').toLowerCase());
+      });
+    }
+    if (el.accentColorPicker && /^#[0-9a-fA-F]{6}$/.test(a.accent)) {
+      el.accentColorPicker.value = a.accent;
+    }
+    if (el.optWallpaperEnabled) el.optWallpaperEnabled.checked = !!a.wallpaperEnabled;
+    if (el.optShowMascot) el.optShowMascot.checked = !!a.showMascot;
+    if (el.optWallpaperOpacity) el.optWallpaperOpacity.value = String(a.wallpaperOpacity);
+    if (el.valWallpaperOpacity) el.valWallpaperOpacity.textContent = `${a.wallpaperOpacity}%`;
+    if (el.optWallpaperBlur) el.optWallpaperBlur.value = String(a.wallpaperBlur);
+    if (el.valWallpaperBlur) el.valWallpaperBlur.textContent = `${a.wallpaperBlur}px`;
+    if (el.optTermFont) el.optTermFont.value = a.termFont;
+    if (el.optTermCursorStyle) el.optTermCursorStyle.value = a.termCursorStyle;
+    if (el.optTermFontSize) el.optTermFontSize.value = String(a.termFontSize);
+    if (el.valTermFontSize) el.valTermFontSize.textContent = `${a.termFontSize}px`;
+    if (el.optTermLineHeight) el.optTermLineHeight.value = String(a.termLineHeight);
+    if (el.valTermLineHeight) el.valTermLineHeight.textContent = Number(a.termLineHeight).toFixed(2);
+    if (el.optTermCursorBlink) el.optTermCursorBlink.checked = !!a.termCursorBlink;
+  }
+
+  function applyAppearance(shouldPersist = true, shouldRefit = false) {
+    const valid = THEME_ORDER.includes(state.theme) ? state.theme : 'xiaohei';
+    state.theme = valid;
+    const a = state.appearance;
+    const rootStyle = document.documentElement.style;
+
+    document.documentElement.dataset.theme = valid;
+    document.body.dataset.theme = valid;
+
+    // 强调色覆盖
+    if (a.accent && a.accent !== 'auto' && /^#[0-9a-fA-F]{6}$/.test(a.accent)) {
+      rootStyle.setProperty('--accent', a.accent);
+      rootStyle.setProperty('--accent-hover', a.accent);
+      rootStyle.setProperty('--accent-soft', hexToRgba(a.accent, 0.14));
+      rootStyle.setProperty('--accent-border', hexToRgba(a.accent, 0.38));
+    } else {
+      rootStyle.removeProperty('--accent');
+      rootStyle.removeProperty('--accent-hover');
+      rootStyle.removeProperty('--accent-soft');
+      rootStyle.removeProperty('--accent-border');
+    }
+
+    if (el.themeToggleLabel) {
+      el.themeToggleLabel.textContent = THEME_LABELS[valid] || valid;
+    }
+
+    // 顶栏罗小黑头像徽标
+    const showMascotImg = !!a.showMascot;
+    if (el.brandIconMascot && el.brandIconDefault) {
+      el.brandIconMascot.classList.toggle('hidden', !showMascotImg);
+      el.brandIconDefault.classList.toggle('hidden', showMascotImg);
+    }
+
+    // 背景壁纸层
+    const activeWp = hasActiveWallpaper();
+    document.body.classList.toggle('has-wallpaper', activeWp);
+    if (el.terminalWallpaperLayer) {
+      if (activeWp) {
+        const wpUrl = a.wallpaperSource === 'custom' && a.wallpaperCustomDataUrl
+          ? a.wallpaperCustomDataUrl
+          : 'assets/luoxiaohei_bg.jpg';
+        el.terminalWallpaperLayer.style.backgroundImage = `url("${wpUrl}")`;
+        el.terminalWallpaperLayer.style.opacity = String((a.wallpaperOpacity ?? 55) / 100);
+        el.terminalWallpaperLayer.style.filter = a.wallpaperBlur > 0 ? `blur(${a.wallpaperBlur}px)` : 'none';
+        el.terminalWallpaperLayer.classList.remove('hidden');
+      } else {
+        el.terminalWallpaperLayer.style.backgroundImage = 'none';
+        el.terminalWallpaperLayer.classList.add('hidden');
+      }
+    }
+
+    // 同步所有活跃 xterm 实例主题与排版
+    const termTheme = getTerminalTheme();
+    Object.keys(xtermInstances).forEach(id => {
+      const inst = xtermInstances[id];
+      if (inst && inst.term) {
+        inst.term.options.allowTransparency = true;
+        inst.term.options.theme = termTheme;
+        inst.term.options.fontFamily = a.termFont;
+        inst.term.options.fontSize = Number(a.termFontSize) || 13;
+        inst.term.options.lineHeight = Number(a.termLineHeight) || 1.3;
+        inst.term.options.cursorStyle = a.termCursorStyle || 'block';
+        inst.term.options.cursorBlink = !!a.termCursorBlink;
+        if (shouldRefit && inst.fitAddon) {
+          try { inst.fitAddon.fit(); } catch (e) {}
+        }
+      }
+    });
+
+    syncThemeModalControls();
+    if (shouldPersist) {
+      persistState();
+    }
+  }
 
   function loadPersistedState() {
     try {
@@ -52,6 +327,14 @@
       if (typeof data.sendIsHex === 'boolean') {
         state.sendIsHex = data.sendIsHex;
       }
+      if (data.uiPrefsVersion === UI_PREFS_VERSION) {
+        if (typeof data.theme === 'string' && THEME_ORDER.includes(data.theme)) {
+          state.theme = data.theme;
+        }
+        if (data.appearance && typeof data.appearance === 'object') {
+          state.appearance = { ...DEFAULT_APPEARANCE, ...data.appearance };
+        }
+      }
     } catch (e) {
       console.warn('Failed to load persisted state:', e);
     }
@@ -60,6 +343,7 @@
   function persistState() {
     try {
       const data = {
+        uiPrefsVersion: UI_PREFS_VERSION,
         splitMode: state.splitMode,
         splitPanes: state.splitPanes,
         openTabs: Array.from(state.openTabs),
@@ -70,12 +354,82 @@
         maxLogs: state.maxLogs,
         portModes: state.portModes,
         sendIsHex: state.sendIsHex,
+        theme: state.theme,
+        appearance: state.appearance,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch (e) {}
+    } catch (e) {
+      console.warn('Failed to persist state (wallpaper may exceed quota):', e);
+    }
   }
 
   loadPersistedState();
+
+  // ================= 0. 通用剪贴板工具 (兼容桌面 WebView2 与 HTTP 局域网) =================
+  function fallbackCopyText(text) {
+    return new Promise((resolve, reject) => {
+      try {
+        const textArea = document.createElement('textarea');
+        textArea.value = text;
+        textArea.style.position = 'fixed';
+        textArea.style.top = '0';
+        textArea.style.left = '0';
+        textArea.style.width = '2em';
+        textArea.style.height = '2em';
+        textArea.style.padding = '0';
+        textArea.style.border = 'none';
+        textArea.style.outline = 'none';
+        textArea.style.boxShadow = 'none';
+        textArea.style.background = 'transparent';
+        textArea.style.opacity = '0';
+        document.body.appendChild(textArea);
+        textArea.focus();
+        textArea.select();
+        textArea.setSelectionRange(0, textArea.value.length);
+        const successful = document.execCommand('copy');
+        document.body.removeChild(textArea);
+        if (successful) {
+          resolve();
+        } else {
+          reject(new Error('execCommand 复制失败'));
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function copyTextToClipboard(text) {
+    if (!text) return Promise.reject(new Error('复制内容为空'));
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
+    }
+    return fallbackCopyText(text);
+  }
+
+  function readTextFromClipboard() {
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      return navigator.clipboard.readText();
+    }
+    return Promise.reject(new Error('当前浏览器上下文不支持直接读取剪贴板，请使用桌面窗口或 Ctrl+V'));
+  }
+
+  function pasteFromClipboardToTerminal(portId, inst) {
+    if (!inst || !inst.term) return;
+    readTextFromClipboard()
+      .then((text) => {
+        if (!text) return;
+        if (inst.isSuspended) {
+          resumeTerminal(portId);
+        }
+        inst.term.paste(text);
+        inst.term.focus();
+      })
+      .catch((err) => {
+        const msg = (err && err.message) ? err.message : '读取剪贴板失败';
+        showToast(`⚠️ 粘贴失败: ${msg}`, 'warning');
+      });
+  }
 
   // xterm 终端实例字典: port_id -> { term, fitAddon, dom, termDiv, isSuspended, atLineStart, isGlobal }
   const xtermInstances = {};
@@ -111,14 +465,48 @@
     xtermScrollCount: document.getElementById('xtermScrollCount'),
     xtermBottomBar: document.getElementById('xtermBottomBar'),
     btnToggleXtermBar: document.getElementById('btnToggleXtermBar'),
+    btnToggleDock: document.getElementById('btnToggleDock'),
     btnXtermClear: document.getElementById('btnXtermClear'),
     btnXtermReset: document.getElementById('btnXtermReset'),
     bottomDock: document.getElementById('bottomDock'),
+    btnThemeToggle: document.getElementById('btnThemeToggle'),
+    themeToggleLabel: document.getElementById('themeToggleLabel'),
+    brandIconDefault: document.getElementById('brandIconDefault'),
+    brandIconMascot: document.getElementById('brandIconMascot'),
+    terminalWallpaperLayer: document.getElementById('terminalWallpaperLayer'),
+    themeSettingsModal: document.getElementById('themeSettingsModal'),
+    btnCloseThemeModal: document.getElementById('btnCloseThemeModal'),
+    btnDoneThemeModal: document.getElementById('btnDoneThemeModal'),
+    btnResetThemeSettings: document.getElementById('btnResetThemeSettings'),
+    themeCardsGrid: document.getElementById('themeCardsGrid'),
+    accentSwatches: document.getElementById('accentSwatches'),
+    accentColorPicker: document.getElementById('accentColorPicker'),
+    optWallpaperEnabled: document.getElementById('optWallpaperEnabled'),
+    optShowMascot: document.getElementById('optShowMascot'),
+    btnWallpaperXiaohei: document.getElementById('btnWallpaperXiaohei'),
+    btnUploadWallpaper: document.getElementById('btnUploadWallpaper'),
+    btnClearWallpaper: document.getElementById('btnClearWallpaper'),
+    wallpaperFileInput: document.getElementById('wallpaperFileInput'),
+    optWallpaperOpacity: document.getElementById('optWallpaperOpacity'),
+    valWallpaperOpacity: document.getElementById('valWallpaperOpacity'),
+    optWallpaperBlur: document.getElementById('optWallpaperBlur'),
+    valWallpaperBlur: document.getElementById('valWallpaperBlur'),
+    optTermFont: document.getElementById('optTermFont'),
+    optTermCursorStyle: document.getElementById('optTermCursorStyle'),
+    optTermFontSize: document.getElementById('optTermFontSize'),
+    valTermFontSize: document.getElementById('valTermFontSize'),
+    optTermLineHeight: document.getElementById('optTermLineHeight'),
+    valTermLineHeight: document.getElementById('valTermLineHeight'),
+    optTermCursorBlink: document.getElementById('optTermCursorBlink'),
+    appConfirmModal: document.getElementById('appConfirmModal'),
+    confirmModalTitle: document.getElementById('confirmModalTitle'),
+    confirmModalMessage: document.getElementById('confirmModalMessage'),
+    btnConfirmCancel: document.getElementById('btnConfirmCancel'),
+    btnConfirmOk: document.getElementById('btnConfirmOk'),
     // 工具栏
     selectMaxLogs: document.getElementById('selectMaxLogs'),
     autoScrollToggle: document.getElementById('autoScrollToggle'),
     btnClearLogs: document.getElementById('btnClearLogs'),
-    btnAiAnalyze: document.getElementById('btnAiAnalyze'),
     // 底部控制
     targetPortSelect: document.getElementById('targetPortSelect'),
     activeScopeLabel: document.getElementById('activeScopeLabel'),
@@ -168,6 +556,220 @@
     btnResetQuickCmds: document.getElementById('btnResetQuickCmds'),
   };
 
+  // 自定义深色/浅色确认弹窗 (替代浏览器原生 confirm)
+  function showConfirmDialog(title, message, okText = '确定') {
+    if (!el.appConfirmModal) {
+      return Promise.resolve(false);
+    }
+    if (el.confirmModalTitle) el.confirmModalTitle.textContent = title || '确认操作';
+    if (el.confirmModalMessage) el.confirmModalMessage.textContent = message || '';
+    if (el.btnConfirmOk) el.btnConfirmOk.textContent = okText;
+    el.appConfirmModal.classList.remove('hidden');
+
+    return new Promise((resolve) => {
+      const cleanup = (result) => {
+        el.appConfirmModal.classList.add('hidden');
+        el.btnConfirmCancel?.removeEventListener('click', onCancel);
+        el.btnConfirmOk?.removeEventListener('click', onOk);
+        el.appConfirmModal?.removeEventListener('click', onBackdrop);
+        resolve(result);
+      };
+      const onCancel = () => cleanup(false);
+      const onOk = () => cleanup(true);
+      const onBackdrop = (e) => {
+        if (e.target === el.appConfirmModal) cleanup(false);
+      };
+      el.btnConfirmCancel?.addEventListener('click', onCancel);
+      el.btnConfirmOk?.addEventListener('click', onOk);
+      el.appConfirmModal?.addEventListener('click', onBackdrop);
+    });
+  }
+
+  // 立即应用已保存的外观配置
+  applyAppearance(false, false);
+
+  function openThemeModal() {
+    syncThemeModalControls();
+    el.themeSettingsModal?.classList.remove('hidden');
+  }
+
+  function closeThemeModal() {
+    el.themeSettingsModal?.classList.add('hidden');
+  }
+
+  el.btnThemeToggle?.addEventListener('click', openThemeModal);
+  el.btnCloseThemeModal?.addEventListener('click', closeThemeModal);
+  el.btnDoneThemeModal?.addEventListener('click', closeThemeModal);
+  el.themeSettingsModal?.addEventListener('click', (e) => {
+    if (e.target === el.themeSettingsModal) closeThemeModal();
+  });
+
+  // 主题卡片点击切换
+  el.themeCardsGrid?.querySelectorAll('.theme-card').forEach(card => {
+    card.addEventListener('click', () => {
+      const choice = card.dataset.themeChoice;
+      if (!THEME_ORDER.includes(choice)) return;
+      state.theme = choice;
+      state.appearance.accent = 'auto';
+      if (choice === 'xiaohei') {
+        state.appearance.wallpaperEnabled = true;
+        state.appearance.wallpaperSource = 'xiaohei';
+        state.appearance.showMascot = true;
+      } else if (state.appearance.wallpaperSource === 'xiaohei') {
+        state.appearance.wallpaperEnabled = false;
+      }
+      applyAppearance(true, false);
+      showToast(`已切换主题：${THEME_LABELS[choice]}`, 'info');
+    });
+  });
+
+  // 强调色色板
+  el.accentSwatches?.querySelectorAll('.accent-swatch').forEach(sw => {
+    sw.addEventListener('click', () => {
+      state.appearance.accent = sw.dataset.accent || 'auto';
+      applyAppearance(true, false);
+    });
+  });
+
+  el.accentColorPicker?.addEventListener('input', (e) => {
+    state.appearance.accent = e.target.value;
+    applyAppearance(true, false);
+  });
+
+  // 壁纸与吉祥物控制
+  el.optWallpaperEnabled?.addEventListener('change', (e) => {
+    state.appearance.wallpaperEnabled = e.target.checked;
+    if (e.target.checked && state.appearance.wallpaperSource === 'none') {
+      state.appearance.wallpaperSource = 'xiaohei';
+    }
+    applyAppearance(true, false);
+  });
+
+  el.optShowMascot?.addEventListener('change', (e) => {
+    state.appearance.showMascot = e.target.checked;
+    applyAppearance(true, false);
+  });
+
+  el.btnWallpaperXiaohei?.addEventListener('click', () => {
+    state.appearance.wallpaperSource = 'xiaohei';
+    state.appearance.wallpaperEnabled = true;
+    applyAppearance(true, false);
+    showToast('已应用罗小黑默认壁纸', 'info');
+  });
+
+  el.btnClearWallpaper?.addEventListener('click', () => {
+    state.appearance.wallpaperEnabled = false;
+    state.appearance.wallpaperSource = 'none';
+    state.appearance.wallpaperCustomDataUrl = null;
+    applyAppearance(true, false);
+    showToast('已清除背景壁纸', 'info');
+  });
+
+  el.btnUploadWallpaper?.addEventListener('click', () => {
+    el.wallpaperFileInput?.click();
+  });
+
+  el.wallpaperFileInput?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      showToast('请选择图片文件', 'warning');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxW = 1920;
+        const scale = img.width > maxW ? maxW / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        state.appearance.wallpaperCustomDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        state.appearance.wallpaperSource = 'custom';
+        state.appearance.wallpaperEnabled = true;
+        applyAppearance(true, false);
+        showToast('已应用自定义壁纸', 'success');
+      };
+      img.onerror = () => showToast('图片解码失败', 'error');
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  });
+
+  el.optWallpaperOpacity?.addEventListener('input', (e) => {
+    state.appearance.wallpaperOpacity = Number(e.target.value) || 55;
+    applyAppearance(true, false);
+  });
+
+  el.optWallpaperBlur?.addEventListener('input', (e) => {
+    state.appearance.wallpaperBlur = Number(e.target.value) || 0;
+    applyAppearance(true, false);
+  });
+
+  // 终端排版与光标
+  el.optTermFont?.addEventListener('change', (e) => {
+    state.appearance.termFont = e.target.value;
+    applyAppearance(true, true);
+  });
+
+  el.optTermCursorStyle?.addEventListener('change', (e) => {
+    state.appearance.termCursorStyle = e.target.value;
+    applyAppearance(true, false);
+  });
+
+  el.optTermFontSize?.addEventListener('input', (e) => {
+    state.appearance.termFontSize = Number(e.target.value) || 13;
+    applyAppearance(true, true);
+  });
+
+  el.optTermLineHeight?.addEventListener('input', (e) => {
+    state.appearance.termLineHeight = Number(e.target.value) || 1.3;
+    applyAppearance(true, true);
+  });
+
+  el.optTermCursorBlink?.addEventListener('change', (e) => {
+    state.appearance.termCursorBlink = e.target.checked;
+    applyAppearance(true, false);
+  });
+
+  el.btnResetThemeSettings?.addEventListener('click', () => {
+    state.theme = 'xiaohei';
+    state.appearance = { ...DEFAULT_APPEARANCE };
+    applyAppearance(true, true);
+    showToast('已恢复默认外观（罗小黑主题）', 'info');
+  });
+
+  // 全局 Esc 关闭浮层弹窗 / 下拉菜单
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (el.appConfirmModal && !el.appConfirmModal.classList.contains('hidden')) {
+      el.btnConfirmCancel?.click();
+      return;
+    }
+    if (el.themeSettingsModal && !el.themeSettingsModal.classList.contains('hidden')) {
+      closeThemeModal();
+      return;
+    }
+    if (el.quickCmdModal && !el.quickCmdModal.classList.contains('hidden')) {
+      closeQuickCmdModal();
+      return;
+    }
+    if (el.portManagerModal && !el.portManagerModal.classList.contains('hidden')) {
+      closePortManagerModal();
+      return;
+    }
+    if (el.apiDocModal && !el.apiDocModal.classList.contains('hidden')) {
+      el.apiDocModal.classList.add('hidden');
+      return;
+    }
+    el.subDropdownPanel?.classList.add('hidden');
+    el.addTabDropdown?.classList.add('hidden');
+  });
+
   // ================= 1. 初始化与 WebSocket 通信 =================
   function initWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -177,7 +779,7 @@
     state.ws = new WebSocket(wsUrl);
 
     state.ws.onopen = () => {
-      updateWsStatus(true, '已就绪 (实时流)');
+      updateWsStatus(true, '在线');
       refreshPortsFromServer();
     };
 
@@ -191,7 +793,7 @@
     };
 
     state.ws.onclose = () => {
-      updateWsStatus(false, '连接断开，正在重连...');
+      updateWsStatus(false, '重连中');
       setTimeout(initWebSocket, 2000);
     };
 
@@ -219,7 +821,9 @@
         break;
       case 'history':
         state.logs = msg.events || [];
-        renderAllLogs();
+        if (el.globalBadge) el.globalBadge.textContent = state.logs.length;
+        ensureXtermInstance('global');
+        refreshGlobalTerminalFiltered();
         break;
       case 'event':
         onNewEvent(msg.event || msg);
@@ -317,7 +921,7 @@
       btn.classList.toggle('active', btn.dataset.split === state.splitMode);
     });
 
-    if (state.splitMode !== '1' || (state.activeTab !== 'global' && (state.portViewModes[state.activeTab] || 'term') === 'term')) {
+    if (state.splitMode !== '1' || state.activeTab !== 'global') {
       applySplitLayout();
     }
 
@@ -355,15 +959,17 @@
       const isConnected = !!p.is_open;
       const row = document.createElement('div');
       row.className = `sub-item-row ${isConnected ? 'checked' : 'offline'}`;
+      const safeName = escapeHtml(p.port_name);
+      const safeDesc = escapeHtml(p.description || p.port_name);
       row.innerHTML = `
-        <label class="sub-item-label" title="${p.description || p.port_name}">
-          <input type="checkbox" value="${p.port_name}" ${isConnected ? 'checked' : ''} />
+        <label class="sub-item-label" title="${safeDesc}">
+          <input type="checkbox" value="${safeName}" ${isConnected ? 'checked' : ''} />
           <span class="sub-status-dot ${isConnected ? 'online' : 'offline'}"></span>
-          <span>${p.port_name}</span>
+          <span>${safeName}</span>
         </label>
         <div class="sub-item-right">
-          <span class="sub-item-tag">${p.is_mock ? '测试桩' : (p.baud_rate || '')}</span>
-          <button class="btn-remove-candidate" title="从会话池彻底删除该设备" data-name="${p.port_name}">🗑️</button>
+          <span class="sub-item-tag">${p.is_mock ? '模拟' : escapeHtml(p.baud_rate || '')}</span>
+          <button class="btn-remove-candidate" title="从会话池删除" data-name="${safeName}">${ICONS.trash}</button>
         </div>
       `;
 
@@ -379,11 +985,12 @@
         }
       });
 
-      // 方案 A: 单项右侧删除按钮 (彻底从配置池移除)
+      // 单项右侧删除按钮 (彻底从配置池移除)
       const btnRemove = row.querySelector('.btn-remove-candidate');
       btnRemove.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (confirm(`确定将设备「${p.port_name}」从会话管理池中彻底移除吗？`)) {
+        const ok = await showConfirmDialog('移除设备', `确定将「${p.port_name}」从会话设备池中彻底移除吗？`, '移除');
+        if (ok) {
           await removeCandidatePort(p.port_name);
         }
       });
@@ -394,20 +1001,22 @@
 
   // 连接单个候选端口
   async function connectCandidatePort(p) {
-    if (p.port_name.startsWith('SSH:') || (p.description && p.description.includes('SSH'))) {
-      // SSH 会话连接：直接调 /api/ssh/open，后端若未传 password 会自动提取 config.json 中的保存密码！
+    const isSsh = Boolean(p.ssh_host) || p.port_name.startsWith('SSH:') || (p.description && p.description.includes('SSH'));
+    if (isSsh) {
+      // SSH 会话连接：直接调 /api/ssh/open，透传后端保存的主机/端口/用户名，密码由后端自动从 config.json 提取
       const res = await fetch('/api/ssh/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: p.port_name,
-          host: p.port_name.replace(/^SSH:/, ''),
-          username: 'root'
+          host: p.ssh_host || p.port_name.replace(/^SSH:/, ''),
+          port: p.ssh_port || p.baud_rate || 22,
+          username: p.ssh_username || 'root'
         })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        alert(`连接 SSH ${p.port_name} 失败: ` + (data.message || res.statusText));
+        showToast(`连接 SSH ${p.port_name} 失败: ${data.message || res.statusText}`, 'error');
         await refreshPortsFromServer();
         return false;
       }
@@ -440,10 +1049,10 @@
         await refreshPortsFromServer();
       } else {
         const err = await res.text();
-        alert('移除失败: ' + err);
+        showToast('移除失败: ' + err, 'error');
       }
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      showToast('请求异常: ' + e.message, 'error');
     }
   }
 
@@ -457,13 +1066,13 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        alert('添加失败: ' + (data.message || res.statusText));
+        showToast('添加失败: ' + (data.message || res.statusText), 'error');
         return false;
       }
       await refreshPortsFromServer();
       return true;
     } catch (e) {
-      alert('网络异常: ' + e.message);
+      showToast('网络异常: ' + e.message, 'error');
       return false;
     }
   }
@@ -518,12 +1127,12 @@
     el.btnRefreshScan.textContent = '扫描中...';
     await refreshPortsFromServer();
     renderPortManagerModal();
-    el.btnRefreshScan.textContent = '🔄 重新扫描';
+    el.btnRefreshScan.textContent = '重新扫描';
   });
 
   function renderPortManagerModal() {
     el.hardwarePortsList.innerHTML = '';
-    const hardwarePorts = state.allPorts.filter(p => !p.is_mock && !p.port_name.startsWith('SSH:'));
+    const hardwarePorts = state.allPorts.filter(p => !p.is_mock && !p.ssh_host && !p.port_name.startsWith('SSH:'));
 
     if (hardwarePorts.length === 0) {
       el.hardwarePortsList.innerHTML = `
@@ -535,22 +1144,25 @@
       hardwarePorts.forEach(p => {
         const card = document.createElement('div');
         card.className = 'port-card';
+        const safePort = escapeHtml(p.port_name);
+        const safeDesc = escapeHtml(p.description || '');
+        const domId = p.port_name.replace(/[^a-zA-Z0-9]/g, '_');
         card.innerHTML = `
           <div class="port-card-info">
             <div class="port-card-title">
-              <span class="port-name-text">${p.port_name}</span>
+              <span class="port-name-text">${safePort}</span>
               <span class="status-badge ${p.is_open ? 'open' : (p.is_candidate ? 'candidate' : 'closed')}">
-                ${p.is_open ? '● 已连接' : (p.is_candidate ? '○ 会话候选' : '未添加')}
+                ${p.is_open ? '已连接' : (p.is_candidate ? '已添加' : '未添加')}
               </span>
             </div>
-            <div class="port-card-desc">${p.description}</div>
+            <div class="port-card-desc">${safeDesc}</div>
           </div>
           <div class="port-card-actions">
             ${
               p.is_open
-                ? `<button class="btn btn-danger btn-sm btn-action-port" data-action="close" data-name="${p.port_name}">断开连接</button>`
+                ? `<button class="btn btn-danger btn-sm btn-action-port" data-action="close" data-name="${safePort}">断开</button>`
                 : `
-                  <select class="baud-selector" id="baud_${p.port_name.replace(/[^a-zA-Z0-9]/g, '_')}">
+                  <select class="baud-selector" id="baud_${domId}">
                     <option value="115200" selected>115200</option>
                     <option value="9600">9600</option>
                     <option value="19200">19200</option>
@@ -561,13 +1173,21 @@
                     <option value="921600">921600</option>
                     <option value="1500000">1500000</option>
                   </select>
-                  <button class="btn btn-primary btn-sm btn-action-port" data-action="add" data-name="${p.port_name}">
-                    ${p.is_candidate ? '➕ 更新配置' : '➕ 添加到会话'}
+                  <button class="btn btn-primary btn-sm btn-action-port" data-action="add" data-name="${safePort}">
+                    ${p.is_candidate ? '更新配置' : '添加到会话'}
                   </button>
                 `
             }
           </div>
         `;
+
+        const baudSelect = card.querySelector('.baud-selector');
+        if (baudSelect && p.baud_rate) {
+          const targetBaud = String(p.baud_rate);
+          if (Array.from(baudSelect.options).some(opt => opt.value === targetBaud)) {
+            baudSelect.value = targetBaud;
+          }
+        }
 
         const actionBtn = card.querySelector('.btn-action-port');
         actionBtn.addEventListener('click', async () => {
@@ -578,7 +1198,7 @@
             const baud = parseInt(baudSelect.value, 10);
             const ok = await addCandidatePort({ port_name: portName, baud_rate: baud, is_mock: false });
             if (ok) {
-              alert(`设备 ${portName} 已加入会话候选池！\n请在顶部「会话管理」中勾选方框建立连接。`);
+              showToast(`已将 ${portName} 加入会话池，可在顶部「会话」勾选连接`, 'success');
             }
           } else {
             await closePortApi(portName);
@@ -600,14 +1220,15 @@
       mockPorts.forEach(p => {
         const item = document.createElement('div');
         item.className = 'mock-port-item';
+        const safeMock = escapeHtml(p.port_name);
         item.innerHTML = `
           <div class="mock-item-left">
-            <span class="mock-item-name">🧪 ${p.port_name}</span>
-            <span class="mock-item-info">${p.is_open ? '(模拟数据生成桩，1.5s定时推流)' : '(已断开)'}</span>
+            <span class="mock-item-name">${safeMock}</span>
+            <span class="mock-item-info">${p.is_open ? '模拟推流中 (1.5s)' : '已断开'}</span>
           </div>
           <div class="mock-item-actions" style="display:flex;gap:6px;">
-            ${p.is_open ? `<button class="btn btn-secondary btn-sm btn-stop-mock" data-name="${p.port_name}">断开</button>` : ''}
-            <button class="btn btn-danger btn-sm btn-remove-mock" data-name="${p.port_name}">彻底移除</button>
+            ${p.is_open ? `<button class="btn btn-secondary btn-sm btn-stop-mock" data-name="${safeMock}">断开</button>` : ''}
+            <button class="btn btn-danger btn-sm btn-remove-mock" data-name="${safeMock}">移除</button>
           </div>
         `;
 
@@ -628,7 +1249,7 @@
   el.btnManualConnect.addEventListener('click', async () => {
     const rawPath = el.manualPortName.value.trim();
     if (!rawPath) {
-      alert('请输入串口设备路径（如 /dev/ttyUSB2 或 /dev/ttyS0 或 COM3）');
+      showToast('请输入串口设备路径（如 COM3 或 /dev/ttyUSB0）', 'warning');
       return;
     }
     const baud = parseInt(el.manualBaudRate.value, 10);
@@ -637,11 +1258,11 @@
 
     const success = await addCandidatePort({ port_name: rawPath, baud_rate: baud, is_mock: false });
     el.btnManualConnect.disabled = false;
-    el.btnManualConnect.textContent = '➕ 添加到会话';
+    el.btnManualConnect.textContent = '添加到会话';
 
     if (success) {
       el.manualPortName.value = '';
-      alert(`串口 ${rawPath} 已成功添加到会话管理池！可在顶部「会话管理」中勾选方框建立连接。`);
+      showToast(`已将 ${rawPath} 添加到会话池，请在顶部「会话」勾选连接`, 'success');
       el.portManagerModal.classList.add('hidden');
     }
   });
@@ -649,7 +1270,7 @@
   el.btnSshConnect.addEventListener('click', async () => {
     const host = el.sshHost.value.trim();
     if (!host) {
-      alert('请输入 SSH 主机 IP 或域名（例如 192.168.1.100）');
+      showToast('请输入 SSH 主机 IP 或域名', 'warning');
       return;
     }
     const port = parseInt(el.sshPort.value, 10) || 22;
@@ -659,7 +1280,7 @@
 
     el.btnSshConnect.disabled = true;
     const oldText = el.btnSshConnect.textContent;
-    el.btnSshConnect.textContent = '⏳ 保存中...';
+    el.btnSshConnect.textContent = '保存中...';
 
     try {
       const ok = await addCandidatePort({
@@ -673,7 +1294,7 @@
 
       if (ok) {
         el.sshPassword.value = '';
-        alert(`SSH 会话 (${host}) 已添加到会话管理池！可在顶部「会话管理」中勾选方框建立连接。`);
+        showToast(`SSH (${host}) 已添加到会话池，请在顶部「会话」勾选连接`, 'success');
         el.portManagerModal.classList.add('hidden');
       }
     } finally {
@@ -687,7 +1308,7 @@
     const mockName = `COM${mockIndex}_TEST`;
     const ok = await addCandidatePort({ port_name: mockName, baud_rate: 115200, is_mock: true });
     if (ok) {
-      alert(`测试模拟串口 ${mockName} 已添加到会话管理池！可在顶部「会话管理」中勾选连接。`);
+      showToast(`模拟串口 ${mockName} 已添加到会话池`, 'success');
     }
   });
 
@@ -704,18 +1325,18 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        alert('打开端口失败: ' + (data.message || res.statusText));
+        showToast('打开端口失败: ' + (data.message || res.statusText), 'error');
         return false;
       }
       state.subscribedPorts.add(portName);
       const inst = xtermInstances[portName];
       if (inst && inst.term) {
-        inst.term.writeln('\r\n\x1b[1;32m--- [serialAI] 物理连接已重新建立，实时数据流已接入 ---\x1b[0m\r\n');
+        inst.term.writeln('\r\n\x1b[1;32m--- [serialAI] 连接已建立 ---\x1b[0m\r\n');
       }
       await refreshPortsFromServer();
       return true;
     } catch (e) {
-      alert('请求错误: ' + e);
+      showToast('请求错误: ' + e, 'error');
       return false;
     }
   }
@@ -729,19 +1350,17 @@
       });
       if (res.ok) {
         state.subscribedPorts.delete(portName);
-        // SecureCRT 风格：断开连接绝不关闭 Tab 窗口！
-        // 在终端内输出友好状态提示，保留所有已接收的历史数据
         const inst = xtermInstances[portName];
         if (inst && inst.term) {
-          inst.term.writeln('\r\n\x1b[1;33m--- [serialAI] 物理连接已断开 (硬件句柄已释放) ---\x1b[0m\r\n');
+          inst.term.writeln('\r\n\x1b[1;33m--- [serialAI] 连接已断开 ---\x1b[0m\r\n');
         }
         await refreshPortsFromServer();
       } else {
         const data = await res.json();
-        alert('关闭失败: ' + (data.message || res.statusText));
+        showToast('关闭失败: ' + (data.message || res.statusText), 'error');
       }
     } catch (e) {
-      alert('请求错误: ' + e);
+      showToast('请求错误: ' + e, 'error');
     }
   }
 
@@ -845,15 +1464,16 @@
     el.xtermScrollPill.dataset.targetPort = targetPid;
     el.xtermScrollPill.classList.remove('hidden');
 
+    const safePid = escapeHtml(targetPid);
     if (state.splitMode !== '1') {
       el.xtermScrollPill.innerHTML = `
-        <span>⏸️ <b>[${targetPid}]</b> 悬停已冻结 (<span id="xtermScrollCount">${unreadCount}</span> 行未看)</span>
-        <span class="pill-action">回到底部 ➔</span>
+        <span><b>[${safePid}]</b> 已悬停 · <span id="xtermScrollCount">${unreadCount}</span> 行未读</span>
+        <span class="pill-action">回到底部</span>
       `;
     } else {
       el.xtermScrollPill.innerHTML = `
-        <span>⏸️ 终端输出已悬停 (<span id="xtermScrollCount">${unreadCount}</span> 行未看)</span>
-        <span class="pill-action">回到底部 ➔</span>
+        <span>已悬停 · <span id="xtermScrollCount">${unreadCount}</span> 行未读</span>
+        <span class="pill-action">回到底部</span>
       `;
     }
 
@@ -970,11 +1590,11 @@
         const btnMode = inst.dom.querySelector('.btn-pane-mode');
         if (btnMode) {
           if (newMode === 'hex') {
-            btnMode.textContent = '🔢 HEX';
+            btnMode.textContent = 'HEX';
             btnMode.classList.add('active');
-            btnMode.title = '当前为 HEX 二进制模式，点击切回文本';
+            btnMode.title = '当前为 HEX 模式，点击切回文本';
           } else {
-            btnMode.textContent = '🔤 文本';
+            btnMode.textContent = '文本';
             btnMode.classList.remove('active');
             btnMode.title = '当前为文本模式，点击切换为 HEX';
           }
@@ -994,16 +1614,16 @@
     const target = portId || state.focusedPort || state.activeTab;
     if (!target || target === 'global') {
       el.btnToggleHexMode.classList.remove('active');
-      el.btnToggleHexMode.textContent = '🔢 HEX 模式';
-      el.btnToggleHexMode.title = '当前为全局汇总，请选择具体串口窗口切换 HEX 模式';
+      el.btnToggleHexMode.innerHTML = '<span>HEX</span>';
+      el.btnToggleHexMode.title = '请先选中具体串口窗口再切换 HEX 模式';
       return;
     }
     const isHex = (state.portModes[target] === 'hex');
     el.btnToggleHexMode.classList.toggle('active', isHex);
-    el.btnToggleHexMode.textContent = isHex ? '🔢 HEX 模式 (开)' : '🔢 HEX 模式';
+    el.btnToggleHexMode.innerHTML = isHex ? '<span>HEX · 开</span>' : '<span>HEX</span>';
     el.btnToggleHexMode.title = isHex
-      ? `当前 [${target}] 为 HEX 二进制模式，点击切回普通文本`
-      : `当前 [${target}] 为文本模式，点击切换为 Wireshark HEX 双栏模式`;
+      ? `[${target}] HEX 模式已开启，点击切回文本`
+      : `[${target}] 切换为 HEX 双栏视图`;
   }
 
   function setFocusedPort(portId, shouldFocusTerm = true) {
@@ -1037,29 +1657,29 @@
       if (isGlobal) {
         paneHeader.innerHTML = `
           <div class="pane-port-badge">
-            <span>🌐</span>
-            <span class="global-pane-title">全局汇总聚合终端 (已聚合所有已订阅串口)</span>
-            <span class="pane-suspend-badge hidden" title="该终端处于悬停冻结状态，点击立即回到底部">⏸️ 暂停中 (<span class="pane-suspend-count">0</span>) ➔</span>
+            ${ICONS.globe}
+            <span class="global-pane-title">全局汇总</span>
+            <span class="pane-suspend-badge hidden" title="点击立即回到底部">暂停 (<span class="pane-suspend-count">0</span>)</span>
           </div>
           <div class="pane-tools">
-            <button class="pane-tool-btn btn-pane-clear" title="清屏全局终端屏幕">🧹</button>
-            <button class="pane-tool-btn btn-pane-download" title="下载全局汇总文本">📥</button>
+            <button class="pane-tool-btn btn-pane-clear" title="清屏">${ICONS.trash}</button>
+            <button class="pane-tool-btn btn-pane-download" title="导出">${ICONS.download}</button>
           </div>
         `;
       } else {
         const isHex = (state.portModes[portId] === 'hex');
         paneHeader.innerHTML = `
           <div class="pane-port-badge">
-            <span>🔌</span>
+            ${ICONS.plug}
             <select class="pane-port-select"></select>
-            <span class="pane-suspend-badge hidden" title="该终端处于悬停冻结状态，点击立即回到底部">⏸️ 暂停中 (<span class="pane-suspend-count">0</span>) ➔</span>
+            <span class="pane-suspend-badge hidden" title="点击立即回到底部">暂停 (<span class="pane-suspend-count">0</span>)</span>
           </div>
           <div class="pane-tools">
-            <button class="pane-tool-btn btn-pane-mode ${isHex ? 'active' : ''}" title="切换文本/十六进制HEX模式">${isHex ? '🔢 HEX' : '🔤 文本'}</button>
-            <button class="pane-tool-btn btn-pane-clear" title="清屏当前终端">🧹</button>
-            <button class="pane-tool-btn btn-pane-reset" title="复位终端字符集与状态 (消除制表符/乱码)">🔄</button>
-            <button class="pane-tool-btn btn-pane-download" title="下载该终端文本">📥</button>
-            <button class="pane-tool-btn btn-pane-max" title="切换为单屏独占 (最大化)">🗖</button>
+            <button class="pane-tool-btn btn-pane-mode ${isHex ? 'active' : ''}" title="切换文本 / HEX 模式">${isHex ? 'HEX' : '文本'}</button>
+            <button class="pane-tool-btn btn-pane-clear" title="清屏">${ICONS.trash}</button>
+            <button class="pane-tool-btn btn-pane-reset" title="复位终端">${ICONS.refresh}</button>
+            <button class="pane-tool-btn btn-pane-download" title="导出">${ICONS.download}</button>
+            <button class="pane-tool-btn btn-pane-max" title="单屏最大化">${ICONS.maximize}</button>
           </div>
         `;
       }
@@ -1077,33 +1697,13 @@
       el.xtermWrapper.appendChild(paneCard);
 
       const term = new Terminal({
-        cursorBlink: true,
-        cursorStyle: 'block',
-        fontSize: 13,
-        lineHeight: 1.2,
-        fontFamily: "'Fira Code', ui-monospace, Menlo, Monaco, Consolas, monospace",
-        theme: {
-          background: '#070a10',
-          foreground: '#f1f5f9',
-          cursor: '#06b6d4',
-          selectionBackground: 'rgba(6, 182, 212, 0.35)',
-          black: '#1e293b',
-          red: '#f87171',
-          green: '#4ade80',
-          yellow: '#fbbf24',
-          blue: '#60a5fa',
-          magenta: '#c084fc',
-          cyan: '#22d3ee',
-          white: '#f1f5f9',
-          brightBlack: '#64748b',
-          brightRed: '#fca5a5',
-          brightGreen: '#86efac',
-          brightYellow: '#fde047',
-          brightBlue: '#93c5fd',
-          brightMagenta: '#e879f9',
-          brightCyan: '#67e8f9',
-          brightWhite: '#ffffff',
-        },
+        allowTransparency: true,
+        cursorBlink: !!state.appearance.termCursorBlink,
+        cursorStyle: state.appearance.termCursorStyle || 'block',
+        fontSize: Number(state.appearance.termFontSize) || 13,
+        lineHeight: Number(state.appearance.termLineHeight) || 1.3,
+        fontFamily: state.appearance.termFont || "'Cascadia Mono', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace",
+        theme: getTerminalTheme(),
         scrollback: state.maxLogs || 10000,
         scrollSensitivity: 1.5,
       });
@@ -1130,9 +1730,104 @@
         });
       }
 
-      // 鼠标按下分屏卡片/终端区域时立即激活聚焦
-      paneCard.addEventListener('mousedown', () => {
+      // 鼠标按下分屏卡片/终端区域时立即激活聚焦（点击标题栏下拉/按钮时不抢焦点）
+      paneCard.addEventListener('mousedown', (e) => {
+        const shouldFocusTerm = !e.target.closest('.split-pane-header');
+        setFocusedPort(portId, shouldFocusTerm);
+      });
+
+      // MobaXterm 风格：左键框选/双击/三击释放后自动复制选中内容
+      let isLeftSelecting = false;
+      termDiv.addEventListener('mousedown', (e) => {
+        if (e.button === 0) {
+          isLeftSelecting = true;
+        }
+      });
+
+      window.addEventListener('mouseup', (e) => {
+        if (!isLeftSelecting || e.button !== 0) return;
+        isLeftSelecting = false;
+        setTimeout(() => {
+          if (term.hasSelection()) {
+            const sel = term.getSelection();
+            if (sel && sel.length > 0) {
+              copyTextToClipboard(sel)
+                .then(() => showToast('📋 已复制选中内容', 'info'))
+                .catch(() => {});
+            }
+          }
+        }, 0);
+      });
+
+      // MobaXterm 风格：鼠标右键直接粘贴
+      termDiv.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
         setFocusedPort(portId, true);
+        pasteFromClipboardToTerminal(portId, inst);
+      });
+
+      // 智能键盘复制/粘贴拦截：有选区时 Ctrl+C 复制并清空选区，无选区时 Ctrl+C 仍发送 \x03 中断
+      let swallowCopyKey = false;
+      term.attachCustomKeyEventHandler((e) => {
+        const key = (e.key || '').toLowerCase();
+        const isCtrl = e.ctrlKey && !e.altKey && !e.metaKey;
+
+        // Ctrl+Shift+C 或 Ctrl+Insert：强制复制
+        if ((isCtrl && e.shiftKey && key === 'c') || (isCtrl && !e.shiftKey && e.key === 'Insert')) {
+          e.preventDefault();
+          if (e.type === 'keydown' && term.hasSelection()) {
+            const sel = term.getSelection();
+            if (sel && sel.length > 0) {
+              copyTextToClipboard(sel)
+                .then(() => {
+                  term.clearSelection();
+                  showToast('📋 已复制选中内容', 'info');
+                })
+                .catch(() => {});
+            }
+          }
+          return false;
+        }
+
+        // 智能 Ctrl+C：有选区时复制并清空（再按一次 Ctrl+C 立即发送中断 \x03）
+        if (isCtrl && !e.shiftKey && key === 'c') {
+          if (e.type === 'keydown' && term.hasSelection()) {
+            swallowCopyKey = true;
+            e.preventDefault();
+            const sel = term.getSelection();
+            if (sel && sel.length > 0) {
+              copyTextToClipboard(sel)
+                .then(() => showToast('📋 已复制选中内容', 'info'))
+                .catch(() => {});
+            }
+            term.clearSelection();
+            return false;
+          }
+          if ((e.type === 'keypress' || e.type === 'keyup') && swallowCopyKey) {
+            if (e.type === 'keyup') swallowCopyKey = false;
+            e.preventDefault();
+            return false;
+          }
+        }
+
+        // Ctrl+V / Ctrl+Shift+V / Shift+Insert：粘贴剪贴板
+        const isPasteCombo =
+          (isCtrl && key === 'v') ||
+          (!e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key === 'Insert');
+        if (isPasteCombo) {
+          if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+            e.preventDefault();
+            if (e.type === 'keydown') {
+              pasteFromClipboardToTerminal(portId, inst);
+            }
+            return false;
+          }
+          // 非安全上下文兜底：不阻止默认行为，交由浏览器原生 paste 事件触发 xterm.js 粘贴
+          return false;
+        }
+
+        return true;
       });
 
       // 分屏卡片标题栏中的悬停徽章点击回到底部
@@ -1398,10 +2093,10 @@
       const ph = document.createElement('div');
       ph.className = 'split-pane-placeholder';
       ph.innerHTML = `
-        <div class="ph-icon">🔌</div>
+        <div class="ph-icon">${ICONS.terminal}</div>
         <div class="ph-title">暂无可用的终端</div>
-        <div class="ph-desc">请先在上方「会话管理」中添加串口或 SSH</div>
-        <button class="btn btn-sm btn-primary-outline btn-pane-open-pm" style="margin-top:6px;">+ 开启/连接设备</button>
+        <div class="ph-desc">请先在上方「设备管理」中添加串口或 SSH</div>
+        <button class="btn btn-sm btn-primary-outline btn-pane-open-pm" style="margin-top:6px;">添加设备</button>
       `;
       ph.querySelector('.btn-pane-open-pm').addEventListener('click', openPortManagerModal);
       el.xtermWrapper.appendChild(ph);
@@ -1474,10 +2169,10 @@
       ph.className = 'split-pane-placeholder';
       ph.style.order = String(i);
       ph.innerHTML = `
-        <div class="ph-icon">🗖</div>
-        <div class="ph-title">分屏槽位 ${i + 1} (待接入)</div>
-        <div class="ph-desc">当前活跃终端数不足以占满分屏</div>
-        <button class="btn btn-sm btn-primary-outline btn-pane-open-pm" style="margin-top:4px;">+ 开启更多串口/SSH</button>
+        <div class="ph-icon">${ICONS.grid}</div>
+        <div class="ph-title">分屏槽位 ${i + 1}</div>
+        <div class="ph-desc">打开更多会话标签页即可自动填充</div>
+        <button class="btn btn-sm btn-primary-outline btn-pane-open-pm" style="margin-top:4px;">管理设备</button>
       `;
       ph.querySelector('.btn-pane-open-pm').addEventListener('click', openPortManagerModal);
       el.xtermWrapper.appendChild(ph);
@@ -1546,7 +2241,7 @@
     }
     const content = lines.join('\n');
     if (!content.trim()) {
-      alert(`[${portId}] 终端暂无可导出的内容`);
+      showToast(`[${portId}] 终端暂无可导出的内容`, 'warning');
       return;
     }
     const pad = (n) => String(n).padStart(2, '0');
@@ -1590,20 +2285,22 @@
     });
   });
 
-  el.btnXtermClear.addEventListener('click', () => {
-    const targetPort = (state.splitMode !== '1' && state.focusedPort) ? state.focusedPort : state.activeTab;
-    if (xtermInstances[targetPort]) {
-      const inst = xtermInstances[targetPort];
-      inst.term.write('\x1b[?1049l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b(B\x1b)B\x0f\x1b[0m');
-      inst.term.clear();
-      if (state.terminalBacklogs) {
-        state.terminalBacklogs[targetPort] = '';
+  if (el.btnXtermClear) {
+    el.btnXtermClear.addEventListener('click', () => {
+      const targetPort = (state.splitMode !== '1' && state.focusedPort) ? state.focusedPort : state.activeTab;
+      if (xtermInstances[targetPort]) {
+        const inst = xtermInstances[targetPort];
+        inst.term.write('\x1b[?1049l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b(B\x1b)B\x0f\x1b[0m');
+        inst.term.clear();
+        if (state.terminalBacklogs) {
+          state.terminalBacklogs[targetPort] = '';
+        }
+        fetch(`/api/ports/backlog/clear?port=${encodeURIComponent(targetPort)}`, { method: 'POST' }).catch(() => {});
+        resumeTerminal(targetPort);
+        inst.term.focus();
       }
-      fetch(`/api/ports/backlog/clear?port=${encodeURIComponent(targetPort)}`, { method: 'POST' }).catch(() => {});
-      resumeTerminal(targetPort);
-      inst.term.focus();
-    }
-  });
+    });
+  }
 
   if (el.btnXtermReset) {
     el.btnXtermReset.addEventListener('click', () => {
@@ -1690,12 +2387,13 @@
       tabBtn.dataset.tabId = tabId;
       const portMeta = state.allPorts.find(p => p.port_name === tabId);
       const isOpen = portMeta ? portMeta.is_open : false;
-      const isSsh = tabId.startsWith('SSH');
+      const isSsh = Boolean(portMeta?.ssh_host) || tabId.startsWith('SSH');
+      const safeTab = escapeHtml(tabId);
       tabBtn.innerHTML = `
         <span class="tab-status-dot ${isOpen ? 'online' : 'offline'}" title="${isOpen ? '已连接' : '已断开'}"></span>
-        <span class="tab-icon">${isSsh ? '🌐' : '🔌'}</span>
-        <span class="tab-title">${tabId}${isOpen ? '' : '<span class="tab-offline-text">(已断开)</span>'}</span>
-        <span class="tab-close-btn" title="关闭标签页 (不影响后台接收)">✕</span>
+        <span class="tab-icon">${isSsh ? ICONS.globe : ICONS.plug}</span>
+        <span class="tab-title">${safeTab}${isOpen ? '' : '<span class="tab-offline-text">(离线)</span>'}</span>
+        <span class="tab-close-btn" title="关闭标签页">×</span>
       `;
 
       tabBtn.addEventListener('click', (e) => {
@@ -1780,9 +2478,11 @@
       const item = document.createElement('div');
       item.className = 'dropdown-item';
       const isOpenTab = state.openTabs.has(p.port_name);
+      const safeName = escapeHtml(p.port_name);
+      const isSsh = Boolean(p.ssh_host) || p.port_name.startsWith('SSH');
       item.innerHTML = `
-        <span>🔌 ${p.port_name} <small style="color:var(--text-dim)">(${p.is_open ? '已连接' : '已断开'})</small></span>
-        <span style="font-size:10px;color:var(--text-dim)">${isOpenTab ? '已开Tab' : '+ 打开'}</span>
+        <span class="dropdown-item-left">${isSsh ? ICONS.globe : ICONS.plug}<span>${safeName}</span></span>
+        <span style="font-size:10px;color:var(--text-dim)">${isOpenTab ? '已打开' : (p.is_open ? '在线' : '离线')}</span>
       `;
 
       item.addEventListener('click', () => {
@@ -1877,6 +2577,15 @@
 
     // 4. 实时输出至「全局汇总终端」
     writeEventToGlobalTerminal(event);
+
+    // 5. 若底层串口或 SSH 异常/远端断开，立即刷新端口列表同步在线状态点
+    if (
+      event.source === 'system' &&
+      typeof event.text === 'string' &&
+      (event.text.includes('串口物理断开') || event.text.includes('SSH 会话已关闭'))
+    ) {
+      refreshPortsFromServer();
+    }
   }
 
   // 写入指定的 xterm 实例 (带数据内容绝对物理锁定与暂存隔离)
@@ -2119,6 +2828,20 @@
     });
   }
 
+  // 底部可选命令 / HEX 输入栏开关
+  if (el.btnToggleDock && el.bottomDock) {
+    el.btnToggleDock.addEventListener('click', () => {
+      const hidden = el.bottomDock.classList.toggle('hidden');
+      el.btnToggleDock.classList.toggle('active', !hidden);
+      if (!hidden && el.cmdInput) {
+        el.cmdInput.focus();
+      }
+      setTimeout(() => {
+        applySplitLayout();
+      }, 40);
+    });
+  }
+
   // xterm 底部快捷按键栏收起/展开切换
   if (el.btnToggleXtermBar && el.xtermBottomBar) {
     el.btnToggleXtermBar.addEventListener('click', () => {
@@ -2233,14 +2956,6 @@
     });
   }
 
-  el.btnAiAnalyze.addEventListener('click', () => {
-    const target = state.activeTab === 'global' ? null : state.activeTab;
-    sendWs({
-      type: 'ai_diagnose',
-      port_id: target,
-    });
-  });
-
   const globalTabBtn = el.tabsContainer.querySelector('[data-tab-id="global"]');
   if (globalTabBtn) {
     globalTabBtn.addEventListener('click', () => setActiveTab('global'));
@@ -2254,13 +2969,7 @@
   function handleDownloadLogs() {
     const activePort = (state.splitMode !== '1' && state.focusedPort) ? state.focusedPort : state.activeTab;
     downloadTerminalBuffer(activePort);
-    if (el.btnDownloadLogs) {
-      const origText = el.btnDownloadLogs.textContent;
-      el.btnDownloadLogs.textContent = '✅ 已下载';
-      setTimeout(() => {
-        el.btnDownloadLogs.textContent = origText;
-      }, 1500);
-    }
+    showToast(`已导出 [${activePort}] 终端日志`, 'success');
   }
 
   // ================= 7. API 接口手册交互与在线测试 =================
@@ -2312,52 +3021,7 @@
       });
     });
 
-    // 跨浏览器与非 HTTPS (如局域网 IP / HTTP) 全兼容剪贴板复制工具
-    function copyTextToClipboard(text) {
-      if (!text) return Promise.reject(new Error('复制内容为空'));
-
-      // 1. 如果处于安全上下文 (HTTPS 或 localhost) 且支持 navigator.clipboard
-      if (navigator.clipboard && window.isSecureContext) {
-        return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-      }
-      // 2. 否则通过 textarea + document.execCommand 兼容方案（完全支持所有 HTTP 页面）
-      return fallbackCopy(text);
-    }
-
-    function fallbackCopy(text) {
-      return new Promise((resolve, reject) => {
-        try {
-          const textArea = document.createElement('textarea');
-          textArea.value = text;
-          textArea.style.position = 'fixed';
-          textArea.style.top = '0';
-          textArea.style.left = '0';
-          textArea.style.width = '2em';
-          textArea.style.height = '2em';
-          textArea.style.padding = '0';
-          textArea.style.border = 'none';
-          textArea.style.outline = 'none';
-          textArea.style.boxShadow = 'none';
-          textArea.style.background = 'transparent';
-          textArea.style.opacity = '0';
-          document.body.appendChild(textArea);
-          textArea.focus();
-          textArea.select();
-          textArea.setSelectionRange(0, textArea.value.length);
-          const successful = document.execCommand('copy');
-          document.body.removeChild(textArea);
-          if (successful) {
-            resolve();
-          } else {
-            reject(new Error('execCommand 复制失败'));
-          }
-        } catch (err) {
-          reject(err);
-        }
-      });
-    }
-
-    // cURL 复制按钮
+    // cURL 复制按钮 (复用顶层 copyTextToClipboard)
     el.apiDocModal.querySelectorAll('.btn-copy-curl').forEach(btn => {
       btn.addEventListener('click', () => {
         let curlCmd = btn.dataset.curl;
@@ -2612,9 +3276,10 @@
     toast.textContent = message;
     toast.className = `serial-toast show ${type}`;
     if (toastTimer) clearTimeout(toastTimer);
+    const duration = (type === 'error' || type === 'warning') ? 4000 : 2200;
     toastTimer = setTimeout(() => {
       toast.classList.remove('show');
-    }, 2500);
+    }, duration);
   }
 
   // 获取当前活跃焦点串口
@@ -2689,15 +3354,14 @@
       btn.dataset.id = qc.id;
       btn.title = `快捷执行: ${qc.cmd} ${isHex ? '[HEX格式]' : (isAutoEnter(qc) ? '(含回车)' : '')}\n[右键点击] 可快速编辑或删除`;
 
-      const icon = document.createElement('span');
-      icon.className = 'cmd-icon';
-      icon.textContent = isHex ? '🔢' : '⚡';
+      const dot = document.createElement('span');
+      dot.className = 'cmd-dot';
 
       const label = document.createElement('span');
       label.className = 'cmd-label';
       label.textContent = qc.label || qc.cmd;
 
-      btn.appendChild(icon);
+      btn.appendChild(dot);
       btn.appendChild(label);
 
       btn.addEventListener('click', (e) => {
@@ -2741,8 +3405,8 @@
     if (el.qcInputCmd) el.qcInputCmd.value = item.cmd || '';
     if (el.qcInputAutoEnter) el.qcInputAutoEnter.checked = isAutoEnter(item);
     if (el.qcInputIsHex) el.qcInputIsHex.checked = isHexCmd(item);
-    if (el.qcFormTitle) el.qcFormTitle.textContent = `✏️ 编辑快捷指令 [${item.label || item.cmd}]`;
-    if (el.btnSaveQuickCmd) el.btnSaveQuickCmd.textContent = '💾 保存修改';
+    if (el.qcFormTitle) el.qcFormTitle.textContent = `编辑快捷指令 [${item.label || item.cmd}]`;
+    if (el.btnSaveQuickCmd) el.btnSaveQuickCmd.textContent = '保存修改';
     if (el.btnCancelEditQuickCmd) el.btnCancelEditQuickCmd.classList.remove('hidden');
     if (el.qcInputLabel) el.qcInputLabel.focus();
   }
@@ -2753,8 +3417,8 @@
     if (el.qcInputCmd) el.qcInputCmd.value = '';
     if (el.qcInputAutoEnter) el.qcInputAutoEnter.checked = true;
     if (el.qcInputIsHex) el.qcInputIsHex.checked = false;
-    if (el.qcFormTitle) el.qcFormTitle.textContent = '➕ 添加新快捷指令';
-    if (el.btnSaveQuickCmd) el.btnSaveQuickCmd.textContent = '➕ 添加指令';
+    if (el.qcFormTitle) el.qcFormTitle.textContent = '添加快捷指令';
+    if (el.btnSaveQuickCmd) el.btnSaveQuickCmd.textContent = '添加指令';
     if (el.btnCancelEditQuickCmd) el.btnCancelEditQuickCmd.classList.add('hidden');
   }
 
@@ -2849,7 +3513,7 @@
           const btnRun = document.createElement('button');
           btnRun.className = 'qc-btn-op run';
           btnRun.title = '在当前活跃终端测试执行此指令';
-          btnRun.textContent = '▶ 运行';
+          btnRun.textContent = '运行';
           btnRun.addEventListener('click', () => {
             executeQuickCommand(item);
           });
@@ -2858,7 +3522,7 @@
           const btnEdit = document.createElement('button');
           btnEdit.className = 'qc-btn-op';
           btnEdit.title = '编辑此快捷指令';
-          btnEdit.textContent = '✏️ 编辑';
+          btnEdit.textContent = '编辑';
           btnEdit.addEventListener('click', () => {
             startEditQuickCmd(item.id);
           });
@@ -2867,7 +3531,7 @@
           const btnUp = document.createElement('button');
           btnUp.className = 'qc-btn-op';
           btnUp.title = '上移排序';
-          btnUp.textContent = '▲';
+          btnUp.textContent = '↑';
           btnUp.disabled = index === 0;
           btnUp.addEventListener('click', () => {
             if (index > 0) {
@@ -2884,7 +3548,7 @@
           const btnDown = document.createElement('button');
           btnDown.className = 'qc-btn-op';
           btnDown.title = '下移排序';
-          btnDown.textContent = '▼';
+          btnDown.textContent = '↓';
           btnDown.disabled = index === list.length - 1;
           btnDown.addEventListener('click', () => {
             if (index < list.length - 1) {
@@ -2901,7 +3565,7 @@
           const btnDel = document.createElement('button');
           btnDel.className = 'qc-btn-op del';
           btnDel.title = '删除此快捷指令';
-          btnDel.textContent = '🗑️';
+          btnDel.textContent = '删除';
           btnDel.addEventListener('click', () => {
             state.quickCommands = state.quickCommands.filter(q => q.id !== item.id);
             if (editingQuickCmdId === item.id) {
@@ -2965,7 +3629,7 @@
       el.btnSaveQuickCmd.addEventListener('click', () => {
         const cmdVal = (el.qcInputCmd?.value || '').trim();
         if (!cmdVal) {
-          alert('请输入要执行的命令内容 (如 ps、dmesg 或 55 AA 01 02)');
+          showToast('请输入要执行的命令内容', 'warning');
           if (el.qcInputCmd) el.qcInputCmd.focus();
           return;
         }
@@ -2974,7 +3638,7 @@
         if (isHexVal) {
           const hexClean = cmdVal.replace(/0x/gi, '').replace(/[\s,;]/g, '');
           if (!/^[0-9a-fA-F]*$/.test(hexClean) || hexClean.length === 0) {
-            alert('输入的 HEX 命令格式无效，请输入 16 进制字符 (例如: 55 AA 01 02)');
+            showToast('HEX 格式无效，请输入 16 进制字符（如 55 AA 01 02）', 'warning');
             if (el.qcInputCmd) el.qcInputCmd.focus();
             return;
           }
@@ -3025,8 +3689,9 @@
     }
 
     if (el.btnResetQuickCmds) {
-      el.btnResetQuickCmds.addEventListener('click', () => {
-        if (confirm('确认恢复默认预设快捷指令吗？这将重置所有自定义指令。')) {
+      el.btnResetQuickCmds.addEventListener('click', async () => {
+        const ok = await showConfirmDialog('恢复默认预设', '确认恢复默认快捷指令吗？这将覆盖所有自定义指令。', '恢复默认');
+        if (ok) {
           state.quickCommands = [...DEFAULT_QUICK_COMMANDS];
           saveQuickCommands();
           cancelEditQuickCmd();

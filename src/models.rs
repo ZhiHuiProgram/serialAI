@@ -38,6 +38,12 @@ pub struct PortInfo {
     pub description: String,
     #[serde(default)]
     pub is_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_username: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +76,7 @@ pub struct SendCommandRequest {
 pub enum WsClientMessage {
     #[serde(rename = "subscribe")]
     Subscribe { ports: Vec<String> },
-    #[serde(rename = "send_cmd")]
+    #[serde(rename = "send_cmd", alias = "send")]
     SendCommand {
         port_id: String,
         command: String,

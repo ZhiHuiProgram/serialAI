@@ -45,6 +45,7 @@ impl TerminalStreamProcessor {
             {
                 self.in_alt_screen = true;
                 self.line_buf.clear();
+                self.recent_bytes.clear();
                 status_notice = Some("🖥️ [全屏交互] 进入应用界面 (vi/top/nano) - 终端实时交互中".to_string());
             }
         } else {
@@ -55,6 +56,7 @@ impl TerminalStreamProcessor {
             {
                 self.in_alt_screen = false;
                 self.line_buf.clear();
+                self.recent_bytes.clear();
                 status_notice = Some("🖥️ [全屏交互] 已退出应用界面，恢复常规控制台".to_string());
             }
         }
@@ -141,13 +143,6 @@ pub fn is_prompt_like(raw: &str) -> bool {
         return true;
     }
 
-    // 常见 RTOS 或 Linux 提示符格式，如 "msh />", "root@...:", "admin>"
-    if t.contains('@') || t.contains("msh /") || t.starts_with('/') {
-        if t.ends_with('#') || t.ends_with('$') || t.ends_with('>') || t.ends_with(':') {
-            return true;
-        }
-    }
-
     false
 }
 
@@ -202,8 +197,12 @@ pub fn sanitize_log_line(raw: &str) -> Option<String> {
                 }
             }
         } else if bytes[i] == 0x08 || bytes[i] == 0x7F {
-            // 退格符 Backspace：模拟终端擦除前一个字节
-            cleaned_bytes.pop();
+            // 退格符 Backspace：按完整 UTF-8 字符擦除（避免从中间切断多字节字符）
+            while let Some(b) = cleaned_bytes.pop() {
+                if (b & 0xC0) != 0x80 {
+                    break;
+                }
+            }
             i += 1;
         } else if bytes[i] < 0x20 && bytes[i] != b'\t' && bytes[i] != b' ' {
             // 过滤不可见控制符 (如 BEL, NUL 等)
@@ -244,9 +243,9 @@ pub fn sanitize_log_line(raw: &str) -> Option<String> {
     Some(result)
 }
 
-/// 纯文本提取函数：去除所有 ANSI CSI 和 OSC 转义序列
+/// 纯文本提取函数：去除所有 ANSI CSI 和 OSC 转义序列（完整保留 UTF-8 多字节字符）
 pub fn strip_ansi_codes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut out_bytes = Vec::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
 
@@ -280,14 +279,14 @@ pub fn strip_ansi_codes(input: &str) -> String {
                 }
             }
         } else if bytes[i] >= 0x20 || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r' {
-            out.push(bytes[i] as char);
+            out_bytes.push(bytes[i]);
             i += 1;
         } else {
             i += 1;
         }
     }
 
-    out
+    String::from_utf8_lossy(&out_bytes).into_owned()
 }
 
 /// 判断行文本是否看起来像控制台交互提示符 (如 root@host:~#, / #, ~, $, >, =>)
@@ -435,5 +434,45 @@ mod tests {
         assert!(!is_prompt_like("v"));
         assert!(!is_prompt_like("vi"));
         assert!(!is_prompt_like("vi /config"));
+    }
+
+    #[test]
+    fn test_strip_ansi_codes_utf8_chinese() {
+        let raw = "\x1b[32m系统启动成功\x1b[0m：温度=42℃";
+        assert_eq!(strip_ansi_codes(raw), "系统启动成功：温度=42℃");
+    }
+
+    #[test]
+    fn test_clean_command_output_chinese() {
+        let raw = "echo 你好世界\r\n\x1b[01;34m你好世界\x1b[0m\r\n\x1b[01;32m测试通过\x1b[0m\r\n/ # ";
+        let cleaned = clean_command_output(raw, "echo 你好世界", true, true, true);
+        assert_eq!(cleaned, "你好世界\n测试通过");
+    }
+
+    #[test]
+    fn test_sanitize_backspace_utf8() {
+        let raw = "你好中\x08文";
+        assert_eq!(sanitize_log_line(raw), Some("你好文".to_string()));
+    }
+
+    #[test]
+    fn test_alt_screen_toggle_no_stale_retrigger() {
+        let mut proc = TerminalStreamProcessor::new();
+        let (notice_enter, lines_enter) = proc.process_chunk(b"\x1b[?1049h");
+        assert!(notice_enter.is_some());
+        assert!(lines_enter.is_empty());
+
+        // 处于 alt screen 期间普通数据不产生日志行，也不会误退出
+        let (notice_mid, lines_mid) = proc.process_chunk(b"top output\n");
+        assert!(notice_mid.is_none());
+        assert!(lines_mid.is_empty());
+
+        let (notice_exit, _) = proc.process_chunk(b"\x1b[?1049l");
+        assert!(notice_exit.is_some());
+
+        // 退出后普通数据不应被残留的 enter 序列再次拉回 alt screen
+        let (notice_after, lines_after) = proc.process_chunk(b"hello world\n");
+        assert!(notice_after.is_none());
+        assert_eq!(lines_after, vec!["hello world".to_string()]);
     }
 }

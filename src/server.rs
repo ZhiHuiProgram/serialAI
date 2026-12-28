@@ -80,20 +80,31 @@ async fn static_asset_handler(uri: axum::http::Uri) -> Response {
         path = "index.html".to_string();
     }
 
+    // 防止路径穿越攻击 (Path Traversal)
+    if path.contains("..") || path.contains('\\') || path.contains('\0') {
+        return (StatusCode::NOT_FOUND, "File Not Found").into_response();
+    }
+
     // 1. 优先读取磁盘本地 web/ 目录 (支持工作区与独立运行时的路径归一)
     let web_dir = crate::path_utils::get_web_dir();
-    let local_file_path = web_dir.join(&path);
-    if local_file_path.is_file() {
-        if let Ok(bytes) = std::fs::read(&local_file_path) {
-            let mime_type = mime_guess::from_path(&path).first_or_octet_stream();
-            return (
-                [
-                    (header::CONTENT_TYPE, HeaderValue::from_str(mime_type.as_ref()).unwrap()),
-                    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store, must-revalidate")),
-                ],
-                bytes,
-            )
-                .into_response();
+    if let (Ok(canonical_web_dir), Ok(canonical_file)) = (
+        std::fs::canonicalize(&web_dir),
+        std::fs::canonicalize(web_dir.join(&path)),
+    ) {
+        if canonical_file.starts_with(&canonical_web_dir) && canonical_file.is_file() {
+            if let Ok(bytes) = tokio::fs::read(&canonical_file).await {
+                let mime_type = mime_guess::from_path(&path).first_or_octet_stream();
+                let content_type = HeaderValue::from_str(mime_type.as_ref())
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+                return (
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store, must-revalidate")),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -101,9 +112,11 @@ async fn static_asset_handler(uri: axum::http::Uri) -> Response {
     match WebAssets::get(&path) {
         Some(content) => {
             let mime_type = mime_guess::from_path(&path).first_or_octet_stream();
+            let content_type = HeaderValue::from_str(mime_type.as_ref())
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
             (
                 [
-                    (header::CONTENT_TYPE, HeaderValue::from_str(mime_type.as_ref()).unwrap()),
+                    (header::CONTENT_TYPE, content_type),
                     (header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store, must-revalidate")),
                 ],
                 content.data,
@@ -114,13 +127,18 @@ async fn static_asset_handler(uri: axum::http::Uri) -> Response {
             // SPA fallback: 若未匹配到且无后缀，回退到 index.html
             if !path.contains('.') {
                 let local_index = web_dir.join("index.html");
-                if local_index.is_file() {
-                    if let Ok(bytes) = std::fs::read(&local_index) {
-                        return (
-                            [(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))],
-                            bytes,
-                        )
-                            .into_response();
+                if let (Ok(canonical_web_dir), Ok(canonical_index)) = (
+                    std::fs::canonicalize(&web_dir),
+                    std::fs::canonicalize(&local_index),
+                ) {
+                    if canonical_index.starts_with(&canonical_web_dir) && canonical_index.is_file() {
+                        if let Ok(bytes) = tokio::fs::read(&canonical_index).await {
+                            return (
+                                [(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))],
+                                bytes,
+                            )
+                                .into_response();
+                        }
                     }
                 }
                 if let Some(content) = WebAssets::get("index.html") {
@@ -606,8 +624,11 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>) {
         let _ = ws_sender.send(Message::Text(json.into())).await;
     }
 
-    // 2. 补发所有已开启端口的终端屏幕历史回放流 (Terminal Replay)
-    let replays = state.port_manager.get_all_terminal_backlogs().await;
+    // 2. 补发所有已开启端口的终端屏幕历史回放流 (每端口仅推最近 512KB，防止 WebView 卡死)
+    let replays = state
+        .port_manager
+        .get_all_terminal_backlogs_tail(512 * 1024)
+        .await;
     for (port_id, data) in replays {
         let replay_msg = WsServerMessage::TerminalReplay { port_id, data };
         if let Ok(json) = serde_json::to_string(&replay_msg) {
@@ -615,21 +636,40 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
-    // 2. 协程 A：将 Rust 后端的广播流推送到 WebSocket
+    // 2. 协程 A：将 Rust 后端的广播流与端口状态变更推送到 WebSocket
     let mut broadcast_rx = state.port_manager.subscribe();
+    let mut ports_changed_rx = state.port_manager.subscribe_ports_changed();
+    let pm_for_send = state.port_manager.clone();
     let sub_ports_clone = subscribed_ports.clone();
 
     let mut send_task = tokio::spawn(async move {
         loop {
-            // 1. 等待第一条就绪事件，并容错处理 Lagged（广播队列满时自动追帧，杜绝协程退出断流）
-            let first_event = match broadcast_rx.recv().await {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    eprintln!("[WS] 广播通道积压，自动跳过 {} 条消息以追赶最新实时数据", missed);
+            // 1. 同时监听端口状态变化与事件广播，并容错处理 Lagged
+            let first_event = tokio::select! {
+                changed = ports_changed_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let ports = pm_for_send.list_ports().await;
+                    let ports_msg = WsServerMessage::PortsUpdate { ports };
+                    if let Ok(json) = serde_json::to_string(&ports_msg) {
+                        if ws_sender.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
                     continue;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    break;
+                recv_res = broadcast_rx.recv() => {
+                    match recv_res {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            eprintln!("[WS] 广播通道积压，自动跳过 {} 条消息以追赶最新实时数据", missed);
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            break;
+                        }
+                    }
                 }
             };
 
