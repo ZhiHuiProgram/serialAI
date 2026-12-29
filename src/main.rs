@@ -30,6 +30,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v == "127.0.0.1")
             .unwrap_or(false);
 
+    // GUI 模式下启用单实例保护，避免误开多个窗口互抢同一 COM 口
+    #[cfg(target_os = "windows")]
+    let _instance_guard = if !headless {
+        match single_instance::acquire_or_focus_existing() {
+            Some(g) => Some(g),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -250,4 +261,84 @@ fn create_app_icon() -> Option<Icon> {
     }
 
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
+}
+
+#[cfg(target_os = "windows")]
+mod single_instance {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(lp_mutex_attributes: *const core::ffi::c_void, b_initial_owner: i32, lp_name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(lp_enum_func: extern "system" fn(isize, isize) -> i32, l_param: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    pub struct SingleInstanceGuard(isize);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    extern "system" fn enum_find_serial_ai(hwnd: isize, l_param: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title.starts_with("serialAI") {
+                    let target = l_param as *mut isize;
+                    *target = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+    }
+
+    pub fn acquire_or_focus_existing() -> Option<SingleInstanceGuard> {
+        let name: Vec<u16> = OsStr::new("Local\\serialAI_SingleInstance_Mutex")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(core::ptr::null(), 0, name.as_ptr());
+            if handle == 0 {
+                return Some(SingleInstanceGuard(0));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let mut found: isize = 0;
+                EnumWindows(enum_find_serial_ai, (&mut found as *mut isize) as isize);
+                if found != 0 {
+                    ShowWindow(found, SW_RESTORE);
+                    SetForegroundWindow(found);
+                }
+                CloseHandle(handle);
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
 }

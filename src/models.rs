@@ -13,8 +13,9 @@ pub enum MessageSource {
 
 #[derive(Debug, Clone)]
 pub enum PortCommand {
-    Line(String), // 普通按行指令（自动补 \n）
-    Raw(Vec<u8>), // 终端原生按键流（如 Tab, Ctrl+C, vi 方向键，原样下发不加换行）
+    Line(String),               // 普通按行指令（自动补 \n）
+    Raw(Vec<u8>),               // 终端原生按键流（如 Tab, Ctrl+C, vi 方向键，原样下发不加换行）
+    Resize { cols: u32, rows: u32 }, // 终端窗口尺寸变化（同步 SSH PTY 行列数）
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +94,12 @@ pub enum WsClientMessage {
     SendRaw {
         port_id: String,
         data: String,
+    },
+    #[serde(rename = "resize")]
+    Resize {
+        port_id: String,
+        cols: u16,
+        rows: u16,
     },
     #[serde(rename = "ai_diagnose")]
     AiDiagnose { port_id: Option<String> },

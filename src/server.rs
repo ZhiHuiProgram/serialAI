@@ -56,6 +56,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/ports/add_candidate", post(add_candidate_handler))
         .route("/api/ports/open", post(open_port_handler))
         .route("/api/ports/close", post(close_port_handler))
+        .route("/api/ports/reopen", post(reopen_port_handler))
         .route("/api/ports/remove", post(remove_port_handler))
         .route("/api/ssh/open", post(open_ssh_handler))
         .route("/api/ports/send", post(send_command_handler))
@@ -229,6 +230,31 @@ async fn close_port_handler(
     Ok(Json(serde_json::json!({
         "success": true,
         "message": format!("端口 {} 已成功关闭", req.port_name)
+    })))
+}
+
+// API: 一键重连串口或 SSH 会话
+async fn reopen_port_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClosePortRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    state
+        .port_manager
+        .reopen_port(&req.port_name)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": e
+                })),
+            )
+        })?;
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "message": format!("端口 {} 已重新连接", req.port_name)
     })))
 }
 
@@ -753,6 +779,9 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>) {
                         }
                         WsClientMessage::SendRaw { port_id, data } => {
                             let _ = pm.send_raw(&port_id, data.into_bytes()).await;
+                        }
+                        WsClientMessage::Resize { port_id, cols, rows } => {
+                            let _ = pm.resize_port(&port_id, cols as u32, rows as u32).await;
                         }
                         WsClientMessage::AiDiagnose { port_id } => {
                             let _ = pm.ai_diagnose(port_id).await;

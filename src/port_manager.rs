@@ -2,7 +2,7 @@ use crate::models::{MessageSource, PortCommand, PortInfo, SerialEvent};
 use chrono::Local;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio_serial::SerialPortBuilderExt;
@@ -94,6 +94,7 @@ pub struct PortHandle {
 pub struct PortManager {
     ports: Arc<RwLock<HashMap<String, PortHandle>>>,
     opening_ports: Arc<RwLock<HashSet<String>>>,
+    reconnect_tasks: Arc<RwLock<HashMap<String, Arc<watch::Sender<bool>>>>>,
     ports_version_tx: watch::Sender<u64>,
     global_broadcast: broadcast::Sender<SerialEvent>,
     ring_buffer: Arc<RwLock<VecDeque<SerialEvent>>>,
@@ -111,6 +112,7 @@ impl PortManager {
         Self {
             ports: Arc::new(RwLock::new(HashMap::new())),
             opening_ports: Arc::new(RwLock::new(HashSet::new())),
+            reconnect_tasks: Arc::new(RwLock::new(HashMap::new())),
             ports_version_tx,
             global_broadcast: tx,
             ring_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(max_history))),
@@ -120,6 +122,116 @@ impl PortManager {
             exec_mutexes: Arc::new(RwLock::new(HashMap::new())),
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// 判定串口读写错误是否为硬件断开/句柄失效等致命错误（覆盖 Windows 常见驱动错误码）
+    pub fn is_fatal_serial_error(e: &std::io::Error) -> bool {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ) {
+            return true;
+        }
+        matches!(
+            e.raw_os_error(),
+            Some(2 | 5 | 6 | 22 | 31 | 116 | 170 | 433 | 995 | 1167)
+        )
+    }
+
+    async fn cancel_reconnect(&self, port_name: &str) {
+        if let Some(tx) = self.reconnect_tasks.write().await.remove(port_name) {
+            let _ = tx.send(true);
+        }
+    }
+
+    async fn cancel_all_reconnects(&self) {
+        let mut map = self.reconnect_tasks.write().await;
+        for (_, tx) in map.drain() {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// 在物理串口意外断开/热拔出后启动后台自动重连任务（每 2s 探测一次）
+    pub fn schedule_serial_reconnect(self: &Arc<Self>, port_name: String, baud_rate: u32) {
+        let pm = self.clone();
+        tokio::spawn(async move {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let stop_tx = Arc::new(stop_tx);
+            {
+                let mut map = pm.reconnect_tasks.write().await;
+                if let Some(prev) = map.insert(port_name.clone(), stop_tx.clone()) {
+                    let _ = prev.send(true);
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {}
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+
+                if pm.ports.read().await.contains_key(&port_name) {
+                    break;
+                }
+
+                let check_name = port_name.clone();
+                let present = tokio::task::spawn_blocking(move || {
+                    serialport::available_ports()
+                        .map(|list| list.iter().any(|p| p.port_name == check_name))
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+
+                if !present {
+                    continue;
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+
+                match pm.open_port_internal(port_name.clone(), baud_rate, false, false).await {
+                    Ok(()) => {
+                        Self::push_event(
+                            &pm.counter,
+                            &pm.ring_buffer,
+                            &pm.global_broadcast,
+                            pm.max_history,
+                            &pm.terminal_backlogs,
+                            &port_name,
+                            MessageSource::System,
+                            format!("✅ 串口 {} 已自动重连 ({})", port_name, baud_rate),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[Serial] 自动重连 {} 暂未成功: {}", port_name, e);
+                    }
+                }
+            }
+
+            let mut map = pm.reconnect_tasks.write().await;
+            if let Some(cur) = map.get(&port_name) {
+                if Arc::ptr_eq(cur, &stop_tx) {
+                    map.remove(&port_name);
+                }
+            }
+        });
     }
 
     pub fn subscribe_ports_changed(&self) -> watch::Receiver<u64> {
@@ -169,6 +281,7 @@ impl PortManager {
 
     /// 优雅关闭所有活跃连接（不修改 config.json，确保下次启动时能恢复已开启设备）
     pub async fn shutdown_all_ports(&self) {
+        self.cancel_all_reconnects().await;
         let mut ports = self.ports.write().await;
         for (_, handle) in ports.drain() {
             let _ = handle.cancel_tx.send(true);
@@ -320,6 +433,7 @@ impl PortManager {
 
     /// 从设备池彻底移除设备
     pub async fn remove_candidate(&self, port_name: &str) -> Result<(), String> {
+        self.cancel_reconnect(port_name).await;
         // 如果当前处于打开状态，先关闭它
         let _ = self.close_port(port_name).await;
 
@@ -699,10 +813,21 @@ impl PortManager {
 
     /// 打开指定端口（真实硬件或模拟端口，带防重入保护）
     pub async fn open_port(
-        &self,
+        self: &Arc<Self>,
         port_name: String,
         baud_rate: u32,
         is_mock: bool,
+    ) -> Result<(), String> {
+        self.cancel_reconnect(&port_name).await;
+        self.open_port_internal(port_name, baud_rate, is_mock, true).await
+    }
+
+    async fn open_port_internal(
+        self: &Arc<Self>,
+        port_name: String,
+        baud_rate: u32,
+        is_mock: bool,
+        persist_config: bool,
     ) -> Result<(), String> {
         {
             let ports = self.ports.read().await;
@@ -735,8 +860,9 @@ impl PortManager {
                     self.terminal_backlogs.clone(),
                 );
             } else {
-                // 启动真实硬件串口协程（不持有全局写锁，阻塞打开放到 spawn_blocking）
+                // 启动真实硬件串口协程（独立读任务 + 断线自动重连）
                 Self::spawn_hardware_worker(
+                    Arc::downgrade(self),
                     port_name.clone(),
                     baud_rate,
                     rx_receiver,
@@ -797,22 +923,23 @@ impl PortManager {
                 .await;
             });
 
-            // 更新 config.json 中的 enabled 状态为 true
-            let _cfg_guard = self.config_lock.lock().await;
-            let mut cfg = Self::read_config().await;
-            if let Some(existing) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
-                existing.enabled = true;
-                existing.baud_rate = baud_rate;
-                existing.is_mock = is_mock;
-            } else {
-                cfg.ports.push(crate::models::SavedPortConfig {
-                    port_name: port_name.clone(),
-                    baud_rate,
-                    is_mock,
-                    enabled: true,
-                });
+            if persist_config {
+                let _cfg_guard = self.config_lock.lock().await;
+                let mut cfg = Self::read_config().await;
+                if let Some(existing) = cfg.ports.iter_mut().find(|p| p.port_name == port_name) {
+                    existing.enabled = true;
+                    existing.baud_rate = baud_rate;
+                    existing.is_mock = is_mock;
+                } else {
+                    cfg.ports.push(crate::models::SavedPortConfig {
+                        port_name: port_name.clone(),
+                        baud_rate,
+                        is_mock,
+                        enabled: true,
+                    });
+                }
+                let _ = self.save_config(&cfg).await;
             }
-            let _ = self.save_config(&cfg).await;
 
             Ok(())
         }
@@ -941,6 +1068,7 @@ impl PortManager {
 
     /// 关闭端口
     pub async fn close_port(&self, port_name: &str) -> Result<(), String> {
+        self.cancel_reconnect(port_name).await;
         let removed_handle = {
             let mut ports = self.ports.write().await;
             ports.remove(port_name)
@@ -1082,6 +1210,71 @@ impl PortManager {
             .map_err(|e| format!("发送按键流失败: {}", e))?;
 
         Ok(())
+    }
+
+    /// 向指定端口同步终端窗口尺寸（仅 SSH 会话实际转发 PTY window_change）
+    pub async fn resize_port(&self, port_id: &str, cols: u32, rows: u32) -> Result<(), String> {
+        if cols == 0 || rows == 0 {
+            return Ok(());
+        }
+        let sender = {
+            let ports = self.ports.read().await;
+            ports.get(port_id).map(|h| h.tx_sender.clone())
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(PortCommand::Resize { cols, rows }).await;
+        }
+        Ok(())
+    }
+
+    /// 一键重连指定串口或 SSH 会话（彻底释放旧句柄并等待驱动清理后重新打开）
+    pub async fn reopen_port(self: &Arc<Self>, port_name: &str) -> Result<(), String> {
+        self.cancel_reconnect(port_name).await;
+
+        // 1. 若当前仍持有句柄，先记录参数并立即取消释放（不改写 config.json 中的 enabled）
+        let prev = {
+            let mut ports = self.ports.write().await;
+            ports.remove(port_name).map(|h| {
+                let _ = h.cancel_tx.send(true);
+                (h.is_mock, h.baud_rate, h.ssh_host, h.ssh_port, h.ssh_username)
+            })
+        };
+        if prev.is_some() {
+            self.notify_ports_changed();
+            tokio::time::sleep(tokio::time::Duration::from_millis(180)).await;
+        }
+
+        // 2. 若之前是 SSH 或配置中存在对应 SSH，走 SSH 重连；否则走串口重连
+        if let Some((_, _, Some(host), port, username)) = prev {
+            self.open_ssh_port(
+                Some(port_name.to_string()),
+                host,
+                port.unwrap_or(22),
+                username.unwrap_or_else(|| "root".to_string()),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        if let Some((is_mock, baud_rate, None, _, _)) = prev {
+            return self.open_port(port_name.to_string(), baud_rate, is_mock).await;
+        }
+
+        let cfg = Self::read_config().await;
+        if let Some(s) = cfg.ssh_sessions.into_iter().find(|s| {
+            s.alias.as_deref() == Some(port_name) || format!("SSH:{}", s.host) == port_name
+        }) {
+            self.open_ssh_port(Some(port_name.to_string()), s.host, s.port, s.username, s.password)
+                .await?;
+            return Ok(());
+        }
+
+        if let Some(p) = cfg.ports.into_iter().find(|p| p.port_name == port_name) {
+            return self.open_port(p.port_name, p.baud_rate, p.is_mock).await;
+        }
+
+        self.open_port(port_name.to_string(), 115200, false).await
     }
 
     /// 供外部 AI Agent / LLM 调用的同步阻塞执行指令通道
@@ -1310,8 +1503,9 @@ impl PortManager {
         Ok(analysis_text)
     }
 
-    // 启动物理硬件串口 Worker (容错解码，不惧非法 UTF-8，提示符超时即刷，断线不误退)
+    // 启动物理硬件串口 Worker（独立读任务避免 select 取消 ReadFile 造成假死 + 致命错误即时释放并自动重连）
     async fn spawn_hardware_worker(
+        weak_pm: Weak<PortManager>,
         port_name: String,
         baud_rate: u32,
         mut tx_rx: mpsc::Receiver<PortCommand>,
@@ -1328,19 +1522,179 @@ impl PortManager {
         // 将可能阻塞的 Windows 驱动打开动作放入 spawn_blocking，防止卡住 Tokio 异步工作线程
         let rt_handle = tokio::runtime::Handle::current();
         let port_name_open = port_name.clone();
-        let mut port = tokio::task::spawn_blocking(move || {
+        let port = tokio::task::spawn_blocking(move || {
             let _enter = rt_handle.enter();
-            tokio_serial::new(&port_name_open, baud_rate).open_native_async()
+            tokio_serial::new(&port_name_open, baud_rate)
+                .data_bits(tokio_serial::DataBits::Eight)
+                .parity(tokio_serial::Parity::None)
+                .stop_bits(tokio_serial::StopBits::One)
+                .flow_control(tokio_serial::FlowControl::None)
+                .open_native_async()
         })
         .await
         .map_err(|e| format!("打开串口 {} 线程异常: {}", port_name, e))?
         .map_err(|e| format!("打开串口 {} 失败: {}", port_name, e))?;
 
+        #[cfg(windows)]
+        let probe_handle = {
+            use std::os::windows::io::AsRawHandle;
+            match win_serial_probe::duplicate_probe_handle(port.as_raw_handle()) {
+                Ok(h) => Some(Arc::new(h)),
+                Err(e) => {
+                    eprintln!("[Serial] 复制串口 {} 探活句柄失败，降级为无探活模式: {}", port_name, e);
+                    None
+                }
+            }
+        };
+
         tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(&mut port);
-            let mut read_buf = [0u8; 4096];
+            let (worker_stop_tx, worker_stop_rx) = watch::channel(false);
+            let (probe_err_tx, mut probe_err_rx) = mpsc::channel::<String>(1);
+            #[cfg(windows)]
+            let probe_task = if let Some(probe_h) = probe_handle {
+                let probe_port_name = port_name.clone();
+                let mut stop_rx = worker_stop_rx;
+                Some(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // 先消耗掉 interval 的立即首次触发，使第一次探活在 +2s 后执行
+                    interval.tick().await;
+                    let mut consecutive_failures = 0u32;
+
+                    loop {
+                        tokio::select! {
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = interval.tick() => {}
+                        }
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+
+                        let h_clone = probe_h.clone();
+                        let mut blocking = tokio::task::spawn_blocking(move || {
+                            win_serial_probe::clear_comm_error(&h_clone)
+                        });
+
+                        tokio::select! {
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow() {
+                                    win_serial_probe::cancel_io_ex(&probe_h);
+                                    let _ = tokio::time::timeout(tokio::time::Duration::from_millis(200), &mut blocking).await;
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(tokio::time::Duration::from_secs(3)) => {
+                                win_serial_probe::cancel_io_ex(&probe_h);
+                                let _ = tokio::time::timeout(tokio::time::Duration::from_millis(200), &mut blocking).await;
+                                eprintln!("[Serial] {} ClearCommError 探活超时 (>3s 无响应)", probe_port_name);
+                                let _ = probe_err_tx
+                                    .send("串口驱动探活超时 (>3s 无响应)".to_string())
+                                    .await;
+                                break;
+                            }
+                            res = &mut blocking => {
+                                match res {
+                                    Ok(Ok(comm_errors)) => {
+                                        consecutive_failures = 0;
+                                        if comm_errors != 0 {
+                                            eprintln!(
+                                                "[Serial] {} ClearCommError 自动清除线路错误标志: {}",
+                                                probe_port_name,
+                                                win_serial_probe::format_comm_errors(comm_errors)
+                                            );
+                                        }
+                                    }
+                                    Ok(Err(io_err)) => {
+                                        consecutive_failures += 1;
+                                        let fatal = Self::is_fatal_serial_error(&io_err) || consecutive_failures >= 2;
+                                        eprintln!(
+                                            "[Serial] {} ClearCommError 失败 (fatal={}, count={}): {}",
+                                            probe_port_name, fatal, consecutive_failures, io_err
+                                        );
+                                        if fatal {
+                                            let _ = probe_err_tx
+                                                .send(format!("串口状态探活失败: {}", io_err))
+                                                .await;
+                                            break;
+                                        }
+                                    }
+                                    Err(join_err) => {
+                                        eprintln!("[Serial] {} 探活线程异常: {}", probe_port_name, join_err);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                drop(probe_err_tx);
+                None
+            };
+            #[cfg(windows)]
+            let mut probe_enabled = probe_task.is_some();
+            #[cfg(not(windows))]
+            let mut probe_enabled = {
+                drop(worker_stop_rx);
+                drop(probe_err_tx);
+                false
+            };
+
+            let (mut reader, mut writer) = tokio::io::split(port);
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(64);
+
+            // 独立读任务：防止 50ms flush_timer 反复 cancel Windows overlapped ReadFile 引发驱动僵尸卡死
+            let read_port_name = port_name.clone();
+            let read_task = tokio::spawn(async move {
+                let mut read_buf = [0u8; 4096];
+                let mut consecutive_zeros = 0u32;
+                let mut consecutive_errors = 0u32;
+                loop {
+                    match reader.read(&mut read_buf).await {
+                        Ok(0) => {
+                            consecutive_zeros += 1;
+                            if consecutive_zeros >= 10 {
+                                let _ = chunk_tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "设备持续返回空读取 (EOF)",
+                                    )))
+                                    .await;
+                                break;
+                            }
+                            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                        }
+                        Ok(n) => {
+                            consecutive_zeros = 0;
+                            consecutive_errors = 0;
+                            if chunk_tx.send(Ok(read_buf[..n].to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            consecutive_errors += 1;
+                            let fatal = Self::is_fatal_serial_error(&e) || consecutive_errors >= 5;
+                            eprintln!(
+                                "[Serial] 读取 {} 异常 (fatal={}, count={}): {}",
+                                read_port_name, fatal, consecutive_errors, e
+                            );
+                            if fatal {
+                                let _ = chunk_tx.send(Err(e)).await;
+                                break;
+                            }
+                            tokio::time::sleep(tokio::time::Duration::from_millis(40)).await;
+                        }
+                    }
+                }
+            });
+
             let mut stream_proc = crate::terminal_filter::TerminalStreamProcessor::new();
             let mut flush_timer = tokio::time::interval(tokio::time::Duration::from_millis(50));
+            let mut unexpected_disconnect: Option<String> = None;
 
             loop {
                 if *cancel_rx.borrow() {
@@ -1352,17 +1706,13 @@ impl PortManager {
                             break;
                         }
                     }
-                    read_res = reader.read(&mut read_buf) => {
-                        match read_res {
-                            Ok(0) => {
-                                tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-                            }
-                            Ok(n) => {
-                                let chunk = &read_buf[..n];
-                                let hex_str = Self::bytes_to_hex(chunk);
+                    maybe_chunk = chunk_rx.recv() => {
+                        match maybe_chunk {
+                            Some(Ok(chunk)) => {
+                                let hex_str = Self::bytes_to_hex(&chunk);
 
-                                // 1. 广播原始字节块给 xterm.js 实时交互终端 (VT100 终端模拟，保持原生字符与色彩，同时携带精准 HEX)
-                                let raw_text = String::from_utf8_lossy(chunk).to_string();
+                                // 1. 广播原始字节块给 xterm.js 实时交互终端
+                                let raw_text = String::from_utf8_lossy(&chunk).to_string();
                                 Self::push_event_with_hex(
                                     &counter,
                                     &ring_buffer,
@@ -1375,8 +1725,8 @@ impl PortManager {
                                     Some(hex_str),
                                 ).await;
 
-                                // 2. 经过智能终端流处理器（聚合输入字符、过滤全屏 TUI 重绘与噪音行）
-                                let (status_notice, lines_batch) = stream_proc.process_chunk(chunk);
+                                // 2. 经过智能终端流处理器
+                                let (status_notice, lines_batch) = stream_proc.process_chunk(&chunk);
 
                                 if let Some(notice) = status_notice {
                                     Self::push_event(
@@ -1403,26 +1753,24 @@ impl PortManager {
                                     ).await;
                                 }
                             }
-                            Err(e) => {
-                                eprintln!("[Serial] 读取 {} 出现临时异常: {}", port_name, e);
-                                if e.kind() == std::io::ErrorKind::NotFound
-                                    || e.kind() == std::io::ErrorKind::BrokenPipe
-                                    || e.kind() == std::io::ErrorKind::PermissionDenied
-                                {
-                                    Self::push_event(
-                                        &counter,
-                                        &ring_buffer,
-                                        &broadcast_tx,
-                                        max_history,
-                                        &terminal_backlogs,
-                                        &port_name,
-                                        MessageSource::System,
-                                        format!("串口物理断开: {}", e),
-                                    ).await;
-                                    break;
-                                } else {
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(40)).await;
-                                }
+                            Some(Err(e)) => {
+                                unexpected_disconnect = Some(format!("{}", e));
+                                break;
+                            }
+                            None => {
+                                unexpected_disconnect = Some("读取协程已退出".to_string());
+                                break;
+                            }
+                        }
+                    }
+                    probe_res = probe_err_rx.recv(), if probe_enabled => {
+                        match probe_res {
+                            Some(probe_reason) => {
+                                unexpected_disconnect = Some(probe_reason);
+                                break;
+                            }
+                            None => {
+                                probe_enabled = false;
                             }
                         }
                     }
@@ -1449,18 +1797,39 @@ impl PortManager {
                                 }
                                 if let Err(e) = writer.write_all(&payload).await {
                                     eprintln!("写入串口 {} 错误: {}", port_name, e);
+                                    if Self::is_fatal_serial_error(&e) {
+                                        unexpected_disconnect = Some(format!("写入失败: {}", e));
+                                        break;
+                                    }
                                 }
                             }
                             Some(PortCommand::Raw(bytes)) => {
                                 if let Err(e) = writer.write_all(&bytes).await {
                                     eprintln!("写入串口 {} 原始按键流错误: {}", port_name, e);
+                                    if Self::is_fatal_serial_error(&e) {
+                                        unexpected_disconnect = Some(format!("写入失败: {}", e));
+                                        break;
+                                    }
                                 }
                             }
+                            Some(PortCommand::Resize { .. }) => {}
                             None => break,
                         }
                     }
                 }
             }
+
+            // 通知探活任务退出并等待回收（防止悬空句柄探测）
+            let _ = worker_stop_tx.send(true);
+            #[cfg(windows)]
+            if let Some(pt) = probe_task {
+                let _ = tokio::time::timeout(tokio::time::Duration::from_millis(300), pt).await;
+            }
+
+            // 立即终止读任务，确保读写半句柄全部释放，归还系统 COM 口
+            read_task.abort();
+            drop(writer);
+            let _ = read_task.await;
 
             // 协程退出时自动清理活跃端口句柄（仅匹配当前 cancel 令牌）并通知前端
             let mut removed = false;
@@ -1475,6 +1844,25 @@ impl PortManager {
             }
             if removed {
                 Self::notify_ports_changed_tx(&ports_version_tx);
+            }
+
+            if let Some(reason) = unexpected_disconnect {
+                if !*cancel_rx.borrow() {
+                    Self::push_event(
+                        &counter,
+                        &ring_buffer,
+                        &broadcast_tx,
+                        max_history,
+                        &terminal_backlogs,
+                        &port_name,
+                        MessageSource::System,
+                        format!("⚠️ 串口 {} 通信中断 ({})，已释放句柄并启动自动重连...", port_name, reason),
+                    )
+                    .await;
+                    if let Some(pm) = weak_pm.upgrade() {
+                        pm.schedule_serial_reconnect(port_name, baud_rate);
+                    }
+                }
             }
         });
 
@@ -1631,11 +2019,162 @@ impl PortManager {
                                     }
                                 }
                             }
+                            Some(PortCommand::Resize { .. }) => {}
                             None => break,
                         }
                     }
                 }
             }
         });
+    }
+}
+
+#[cfg(windows)]
+mod win_serial_probe {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    pub const CE_RXOVER: u32 = 0x0001;
+    pub const CE_OVERRUN: u32 = 0x0002;
+    pub const CE_RXPARITY: u32 = 0x0004;
+    pub const CE_FRAME: u32 = 0x0008;
+    pub const CE_BREAK: u32 = 0x0010;
+    pub const CE_TXFULL: u32 = 0x0100;
+
+    #[repr(C)]
+    struct ComStat {
+        flags: u32,
+        cb_in_que: u32,
+        cb_out_que: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ClearCommError(
+            h_file: *mut core::ffi::c_void,
+            lp_errors: *mut u32,
+            lp_stat: *mut ComStat,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn DuplicateHandle(
+            h_source_process: *mut core::ffi::c_void,
+            h_source_handle: *mut core::ffi::c_void,
+            h_target_process: *mut core::ffi::c_void,
+            lp_target_handle: *mut *mut core::ffi::c_void,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+        fn CancelIoEx(
+            h_file: *mut core::ffi::c_void,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    pub fn duplicate_probe_handle(raw: RawHandle) -> std::io::Result<OwnedHandle> {
+        let mut dup: *mut core::ffi::c_void = core::ptr::null_mut();
+        let ok = unsafe {
+            let proc_handle = GetCurrentProcess();
+            DuplicateHandle(
+                proc_handle,
+                raw,
+                proc_handle,
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(dup) })
+    }
+
+    pub fn clear_comm_error(handle: &OwnedHandle) -> std::io::Result<u32> {
+        let mut errors: u32 = 0;
+        let mut stat = ComStat {
+            flags: 0,
+            cb_in_que: 0,
+            cb_out_que: 0,
+        };
+        let ok = unsafe { ClearCommError(handle.as_raw_handle(), &mut errors, &mut stat) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(errors)
+    }
+
+    pub fn cancel_io_ex(handle: &OwnedHandle) {
+        unsafe {
+            let _ = CancelIoEx(handle.as_raw_handle(), core::ptr::null_mut());
+        }
+    }
+
+    pub fn format_comm_errors(mask: u32) -> String {
+        if mask == 0 {
+            return "NONE".to_string();
+        }
+        let mut parts = Vec::new();
+        let mut known = 0u32;
+        for (bit, name) in [
+            (CE_RXOVER, "CE_RXOVER"),
+            (CE_OVERRUN, "CE_OVERRUN"),
+            (CE_RXPARITY, "CE_RXPARITY"),
+            (CE_FRAME, "CE_FRAME"),
+            (CE_BREAK, "CE_BREAK"),
+            (CE_TXFULL, "CE_TXFULL"),
+        ] {
+            if mask & bit != 0 {
+                parts.push(name.to_string());
+                known |= bit;
+            }
+        }
+        let unknown = mask & !known;
+        if unknown != 0 {
+            parts.push(format!("0x{:X}", unknown));
+        }
+        parts.join("|")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_fatal_serial_error() {
+        assert!(PortManager::is_fatal_serial_error(&std::io::Error::from_raw_os_error(31)));
+        assert!(PortManager::is_fatal_serial_error(&std::io::Error::from_raw_os_error(995)));
+        assert!(PortManager::is_fatal_serial_error(&std::io::Error::from_raw_os_error(1167)));
+        assert!(PortManager::is_fatal_serial_error(&std::io::Error::from_raw_os_error(6)));
+        assert!(PortManager::is_fatal_serial_error(&std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof"
+        )));
+        assert!(!PortManager::is_fatal_serial_error(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timeout"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_format_comm_errors() {
+        use win_serial_probe::*;
+        assert_eq!(format_comm_errors(0), "NONE");
+        assert_eq!(
+            format_comm_errors(CE_BREAK | CE_FRAME | CE_OVERRUN),
+            "CE_OVERRUN|CE_FRAME|CE_BREAK"
+        );
+        assert_eq!(format_comm_errors(CE_RXPARITY | 0x80), "CE_RXPARITY|0x80");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_duplicate_probe_handle_invalid() {
+        let err = win_serial_probe::duplicate_probe_handle(core::ptr::null_mut())
+            .expect_err("null handle should fail DuplicateHandle");
+        assert!(PortManager::is_fatal_serial_error(&err));
     }
 }

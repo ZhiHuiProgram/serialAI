@@ -468,6 +468,7 @@
     btnToggleDock: document.getElementById('btnToggleDock'),
     btnXtermClear: document.getElementById('btnXtermClear'),
     btnXtermReset: document.getElementById('btnXtermReset'),
+    btnReconnectPort: document.getElementById('btnReconnectPort'),
     bottomDock: document.getElementById('bottomDock'),
     btnThemeToggle: document.getElementById('btnThemeToggle'),
     themeToggleLabel: document.getElementById('themeToggleLabel'),
@@ -1956,6 +1957,15 @@
         }
       }, 100);
 
+      // 动态同步终端行列数给后端（SSH 会话据此触发 PTY window_change，解决 vi/top 折行错位）
+      if (!isGlobal) {
+        term.onResize(({ cols, rows }) => {
+          if (cols > 0 && rows > 0) {
+            sendWs({ type: 'resize', port_id: portId, cols, rows });
+          }
+        });
+      }
+
       // 用户键盘按键输入时：自动解除悬停，跳回最底部并恢复流式跟随
       term.onData((data) => {
         // 过滤鼠标事件转义报文（\x1b[<...M 或 \x1b[M...），杜绝鼠标被当成指令输入发往串口
@@ -2120,7 +2130,17 @@
       setFocusedPort(currentPort);
       setTimeout(() => {
         if (xtermInstances[currentPort]) {
-          try { xtermInstances[currentPort].fitAddon.fit(); } catch (e) {}
+          try {
+            xtermInstances[currentPort].fitAddon.fit();
+            if (currentPort !== 'global' && xtermInstances[currentPort].term.cols > 0) {
+              sendWs({
+                type: 'resize',
+                port_id: currentPort,
+                cols: xtermInstances[currentPort].term.cols,
+                rows: xtermInstances[currentPort].term.rows,
+              });
+            }
+          } catch (e) {}
         }
       }, 50);
       return;
@@ -2188,6 +2208,14 @@
         try {
           if (xtermInstances[pid]) {
             xtermInstances[pid].fitAddon.fit();
+            if (pid !== 'global' && xtermInstances[pid].term.cols > 0) {
+              sendWs({
+                type: 'resize',
+                port_id: pid,
+                cols: xtermInstances[pid].term.cols,
+                rows: xtermInstances[pid].term.rows,
+              });
+            }
           }
         } catch (e) {}
       });
@@ -2312,6 +2340,54 @@
         resumeTerminal(targetPort);
         inst.term.writeln(`\r\n\x1b[1;32m⚡ [serialAI] 已复位 ${targetPort} 终端状态机：已退出全屏应用模式、关闭滚轮输入监听、恢复标准翻页与英文字符集\x1b[0m\r\n`);
         inst.term.focus();
+      }
+    });
+  }
+
+  if (el.btnReconnectPort) {
+    el.btnReconnectPort.addEventListener('click', async () => {
+      const targetPort = (state.splitMode !== '1' && state.focusedPort && state.focusedPort !== 'global')
+        ? state.focusedPort
+        : (state.activeTab !== 'global' ? state.activeTab : null);
+      if (!targetPort) {
+        showToast('请先打开并选中一个具体串口或 SSH 会话再重连', 'warning');
+        return;
+      }
+      const origText = el.btnReconnectPort.textContent;
+      el.btnReconnectPort.disabled = true;
+      el.btnReconnectPort.textContent = '重连中';
+      try {
+        const res = await fetch('/api/ports/reopen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ port_name: targetPort }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          showToast(`重连 ${targetPort} 失败: ${data.message || res.statusText}`, 'error');
+        } else {
+          showToast(`已重连 ${targetPort}`, 'success');
+          const inst = xtermInstances[targetPort];
+          if (inst && inst.term) {
+            resumeTerminal(targetPort);
+            try { inst.fitAddon.fit(); } catch (e) {}
+            if (inst.term.cols > 0) {
+              sendWs({
+                type: 'resize',
+                port_id: targetPort,
+                cols: inst.term.cols,
+                rows: inst.term.rows,
+              });
+            }
+            inst.term.focus();
+          }
+          await refreshPortsFromServer();
+        }
+      } catch (e) {
+        showToast(`重连请求异常: ${e.message}`, 'error');
+      } finally {
+        el.btnReconnectPort.disabled = false;
+        el.btnReconnectPort.textContent = origText;
       }
     });
   }
@@ -2578,13 +2654,30 @@
     // 4. 实时输出至「全局汇总终端」
     writeEventToGlobalTerminal(event);
 
-    // 5. 若底层串口或 SSH 异常/远端断开，立即刷新端口列表同步在线状态点
-    if (
-      event.source === 'system' &&
-      typeof event.text === 'string' &&
-      (event.text.includes('串口物理断开') || event.text.includes('SSH 会话已关闭'))
-    ) {
-      refreshPortsFromServer();
+    // 5. 若底层串口或 SSH 异常/远端断开或自动重连，立即刷新端口列表并同步终端尺寸
+    if (event.source === 'system' && typeof event.text === 'string') {
+      if (
+        event.text.includes('串口物理断开') ||
+        event.text.includes('通信中断') ||
+        event.text.includes('已自动重连') ||
+        event.text.includes('SSH 会话已关闭')
+      ) {
+        refreshPortsFromServer();
+      }
+      if (event.text.includes('SSH 会话已建立')) {
+        const inst = xtermInstances[event.port_id];
+        if (inst && inst.term && inst.term.cols > 0) {
+          setTimeout(() => {
+            try { inst.fitAddon.fit(); } catch (e) {}
+            sendWs({
+              type: 'resize',
+              port_id: event.port_id,
+              cols: inst.term.cols,
+              rows: inst.term.rows,
+            });
+          }, 80);
+        }
+      }
     }
   }
 

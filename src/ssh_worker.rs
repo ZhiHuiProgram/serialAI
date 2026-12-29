@@ -172,6 +172,13 @@ pub async fn spawn_ssh_worker(
                                 eprintln!("[SSH] 写入按键流错误: {}", e);
                             }
                         }
+                        Some(PortCommand::Resize { cols, rows }) => {
+                            if cols > 0 && rows > 0 {
+                                if let Err(e) = channel.window_change(cols, rows, 0, 0).await {
+                                    eprintln!("[SSH] 同步 PTY 尺寸 ({}x{}) 错误: {}", cols, rows, e);
+                                }
+                            }
+                        }
                         None => break,
                     }
                 }
